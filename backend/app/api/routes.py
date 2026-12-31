@@ -10,7 +10,7 @@ from typing import Any, Optional
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel
 from sqlmodel import Session, select
@@ -31,6 +31,8 @@ from app.services.ingest import ingest_upload, ingest_url
 from app.services.jobs import enqueue_job, job_runner
 from app.services.author_utils import sanitize_author_list
 from app.services.local_gpu import local_gpu_runtime_status
+from app.services.report_citation import complete_citation
+from app.services.analysis.reader import key_findings as reader_key_findings, reader_artifact
 from app.services.report_retention import (
     is_document_saved,
     list_saved_reports,
@@ -65,7 +67,7 @@ SUPPLEMENT_MARKER_RE = re.compile(
 )
 
 CONFIDENCE_TAG_RE = re.compile(
-    r"\s*(?:\((?:model\s+)?confidence[:\s]*\d{1,3}(?:\.\d+)?%?\)|(?:model\s+)?confidence[:\s]+\d{1,3}(?:\.\d+)?%|\(\d{1,3}(?:\.\d+)?%\))\s*",
+    r"\s*(?:\((?:model\s+)?confidence[:\s]*\d{1,3}(?:\.\d+)?%?\)|(?:model\s+)?confidence[:\s]+\d{1,3}(?:\.\d+)?%|(?<=[.!?])\s+\(\d{1,3}(?:\.\d+)?%\)$)\s*",
     flags=re.IGNORECASE,
 )
 FIGURE_ORDER_RE = re.compile(r"(?:\bfig(?:ure)?\b|^f)\s*[_:\s-]*(s?\d+)([a-z]?)", flags=re.IGNORECASE)
@@ -242,6 +244,8 @@ def _load_runtime_events(*, limit: int, since: str | None = None) -> list[Deskto
 
 
 def _grobid_health() -> dict[str, Any]:
+    if settings.parser_engine == "native":
+        return {"url": "", "ready": False, "status_code": None, "error": "", "parser": "native"}
     url = settings.grobid_url.rstrip("/") + "/api/isalive"
     try:
         response = httpx.get(url, timeout=2)
@@ -260,6 +264,22 @@ def _grobid_health() -> dict[str, Any]:
     }
 
 
+def _report_provider(summary: dict[str, Any], diagnostics: dict[str, Any] | None) -> str:
+    # The current server may use a different provider than a saved report.
+    for source in (diagnostics, summary.get("analysis_diagnostics")):
+        if not isinstance(source, dict):
+            continue
+        payload = source.get("diagnostics", source)
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("provider") in ("local", "openai"):
+            return payload["provider"]
+        gpu = payload.get("local_gpu")
+        if isinstance(gpu, dict) and gpu.get("local_gpu_mode"):
+            return "openai" if gpu["local_gpu_mode"] == "openai" else "local"
+    return settings.llm_provider_normalized
+
+
 def _report_validity(summary_json: dict[str, Any], analysis_diagnostics: dict[str, Any] | None) -> dict[str, Any]:
     diagnostics = analysis_diagnostics if isinstance(analysis_diagnostics, dict) else {}
     if not diagnostics and isinstance(summary_json, dict) and isinstance(summary_json.get("analysis_diagnostics"), dict):
@@ -276,7 +296,7 @@ def _report_validity(summary_json: dict[str, Any], analysis_diagnostics: dict[st
         summary_json=summary_json if isinstance(summary_json, dict) else {},
         diagnostics=diagnostics,
         job_status="completed",
-        provider=settings.llm_provider_normalized,
+        provider=_report_provider(summary_json, diagnostics),
         require_source_provenance=False,
     )
 
@@ -291,7 +311,7 @@ def _enrich_stored_validity_warnings(
         summary_json=summary_json,
         diagnostics=diagnostics,
         job_status="completed",
-        provider=settings.llm_provider_normalized,
+        provider=_report_provider(summary_json, diagnostics),
         require_source_provenance=False,
     )
     enriched = dict(refreshed) if isinstance(refreshed, dict) else dict(stored_validity)
@@ -318,7 +338,7 @@ def _enrich_stored_validity_warnings(
 
 def _openai_report_invalid_reason(summary_json: dict[str, Any], analysis_diagnostics: dict[str, Any] | None = None) -> str:
     validity = _report_validity(summary_json, analysis_diagnostics)
-    return invalid_report_reason(validity, provider=settings.llm_provider_normalized)
+    return invalid_report_reason(validity, provider=_report_provider(summary_json, analysis_diagnostics))
 
 
 def _compact_report_validity(summary_json: dict[str, Any], analysis_diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -350,12 +370,15 @@ def _report_warning_messages(summary_json: dict[str, Any], analysis_diagnostics:
     validity = _report_validity(summary_json, analysis_diagnostics)
     reasons = [str(reason).strip() for reason in validity.get("warning_reasons", []) if str(reason).strip()]
     messages: list[str] = []
+    hosted = _report_provider(summary_json, analysis_diagnostics) == "openai"
     if any("large_prompt" in reason for reason in reasons):
         messages.append(
+            "A long model input may have limited the evidence available for synthesis." if hosted else
             "Local context pressure was high in at least one modality; review the Local context budget diagnostics."
         )
     if any("many_local_prompt_batches" == reason or reason.endswith("_many_batches") for reason in reasons):
         messages.append(
+            "The paper was analyzed in batches. Check the main results against the source." if hosted else
             "The paper required many local-model prompt batches, so cross-section synthesis may depend on selected evidence."
         )
     if "section_recall_fallback_used" in reasons:
@@ -1128,7 +1151,7 @@ def _scientific_detail_card(details: Any, max_items: int = 10) -> list[str]:
         if not isinstance(detail, dict):
             continue
         statement = _strip_fallback_id_text(_strip_confidence_tag(detail.get("statement", "")))
-        if not statement:
+        if not statement or reader_artifact(statement, detail.get("section_label", "")):
             continue
         evidence_refs = _sanitize_evidence_refs(detail.get("evidence_refs"))
         if not evidence_refs:
@@ -1194,8 +1217,8 @@ def _sanitize_summary_payload(parsed: dict[str, Any]) -> dict[str, Any]:
             paper_meta["authors_extracted_count"] = authors_extracted_count
             paper_meta["authors_display_count"] = len(authors_display)
 
-    if isinstance(parsed.get("key_findings"), list):
-        parsed["key_findings"] = _dedupe_statement_lines(parsed.get("key_findings"))
+    if isinstance(parsed.get("key_findings"), list) or parsed.get("executive_report"):
+        parsed["key_findings"] = _dedupe_statement_lines(reader_key_findings(parsed))
 
     modalities = parsed.get("modalities")
     if isinstance(modalities, dict):
@@ -1210,7 +1233,7 @@ def _sanitize_summary_payload(parsed: dict[str, Any]) -> dict[str, Any]:
     if isinstance(methods_compact, list):
         normalized_methods: list[dict[str, Any]] = []
         for row in methods_compact:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or reader_artifact(row.get("statement", ""), "methods"):
                 continue
             updated = dict(row)
             if "statement" in row:
@@ -1228,7 +1251,7 @@ def _sanitize_summary_payload(parsed: dict[str, Any]) -> dict[str, Any]:
                 continue
             normalized_rows: list[dict[str, Any]] = []
             for row in rows:
-                if not isinstance(row, dict):
+                if not isinstance(row, dict) or reader_artifact(row.get("statement", ""), section_name):
                     continue
                 updated = dict(row)
                 if "statement" in row:
@@ -1245,6 +1268,9 @@ def _sanitize_summary_payload(parsed: dict[str, Any]) -> dict[str, Any]:
         for section_name in ["introduction", "methods", "results", "discussion", "conclusion"]:
             rows = section_map.get(section_name)
             if isinstance(rows, list):
+                if block_name == "presentation_evidence":
+                    rows = [row for row in rows if isinstance(row, dict)
+                            and not reader_artifact(row.get("statement", ""), section_name)]
                 section_map[section_name] = _dedupe_statement_rows(rows)
 
     sections = parsed.get("sections")
@@ -1255,7 +1281,10 @@ def _sanitize_summary_payload(parsed: dict[str, Any]) -> dict[str, Any]:
                 continue
             rows = block.get("items")
             if isinstance(rows, list):
-                block["items"] = _dedupe_statement_rows(rows)
+                block["items"] = _dedupe_statement_rows([
+                    row for row in rows if isinstance(row, dict)
+                    and not reader_artifact(row.get("statement", ""), section_name)
+                ])
 
     return parsed
 
@@ -1549,7 +1578,24 @@ class UrlIngestRequest(BaseModel):
     fetch_supplements: bool = True
 
 
-@router.post("/documents/from-url")
+def _check_submission_provider(
+    x_papereval_provider: str | None = Header(default=None),
+    origin: str | None = Header(default=None),
+) -> None:
+    # Existing API clients only authorize local analysis. Never silently send
+    # their inputs to a paid provider after a desktop restart.
+    if (x_papereval_provider or "local") != settings.llm_provider_normalized:
+        raise HTTPException(409, "Provider changed. Refresh PaperEval and verify the provider before submitting.")
+    if settings.llm_provider_normalized == "openai":
+        if origin and origin != "tauri://localhost" and not re.fullmatch(
+            r"http://(?:127[.]0[.]0[.]1|localhost)(?::[0-9]+)?", origin
+        ):
+            raise HTTPException(403, "Hosted submission requires the local PaperEval app.")
+        if not settings.openai_configured:
+            raise HTTPException(503, "The PaperEval project key is missing.")
+
+
+@router.post("/documents/from-url", dependencies=[Depends(_check_submission_provider)])
 def create_document_from_url(
     payload: UrlIngestRequest,
     session: Session = Depends(get_session),
@@ -1589,7 +1635,7 @@ def create_document_from_url(
     return {"document_id": document.id, "job_id": job.id}
 
 
-@router.post("/documents/upload")
+@router.post("/documents/upload", dependencies=[Depends(_check_submission_provider)])
 async def create_document_from_upload(
     main_file: UploadFile = File(...),
     supp_files: list[UploadFile] | None = File(default=None),
@@ -1643,6 +1689,33 @@ def list_jobs(
         "limit": limit,
         "sort": normalized_sort,
     }
+
+
+def _prefer_table_images(tables: list[dict], asset_ids: dict[int, int]) -> list[dict]:
+    """Pair one parsed table with one source image, never across pages or assets."""
+    groups: dict[tuple, list[dict]] = {}
+    for item in tables:
+        asset = asset_ids.get(item["chunk_id"])
+        page = item.get("page")
+        match = re.match(r"^\s*table\s+(\d+[a-z]?)\b(?!\.\d)", item["caption"], re.I)
+        if asset is not None and page is not None and match:
+            key = (asset, page, match[1].lower())
+            groups.setdefault(key, []).append(item)
+    redundant = set()
+    for items in groups.values():
+        if len(items) != 2:
+            continue
+        image, text = sorted(items, key=lambda row: not row.get("image_url"))
+        if not image.get("image_url") or text.get("asset_url") or text.get("image_url"):
+            continue
+        if text["source"] != "grobid_tei_table_figure" or image["source"] != "pdffigures2":
+            continue
+        if not image.get("table_preview"):
+            image["table_preview"] = text.get("table_preview")
+        if not image.get("legend") and text.get("legend"):
+            image["legend"], image["legend_source"] = text["legend"], text["legend_source"]
+        redundant.add(text["chunk_id"])
+    return [item for item in tables if item["chunk_id"] not in redundant]
 
 
 @router.get("/documents/{document_id}/media")
@@ -1834,12 +1907,20 @@ def get_document_media(document_id: int, session: Session = Depends(get_session)
         if asset_kind == "main":
             seen_main_table.add(signature)
         seen_any_table.add(signature)
+        pages = meta_obj.get("pages")
+        known_pages = (
+            isinstance(pages, list) and bool(pages)
+            and all(type(page) is int and page > 0 for page in pages)
+            and pages[0] == meta_obj.get("page")
+            and all(a < b for a, b in zip(pages, pages[1:]))
+        )
         tables.append(
             {
                 "chunk_id": int(chunk.id),
                 "anchor": chunk.anchor,
                 "caption": str(meta_obj.get("caption") or ""),
                 "page": meta_obj.get("page"),
+                **({"pages": pages} if known_pages else {}),
                 "source": str(meta_obj.get("source") or ""),
                 "legend": legend_text,
                 "legend_source": legend_source,
@@ -1853,6 +1934,7 @@ def get_document_media(document_id: int, session: Session = Depends(get_session)
         )
 
     figures.sort(key=lambda item: _media_order_key(item, prefer="figure"))
+    tables = _prefer_table_images(tables, {c.id: c.asset_id for c in chunks if c.id and c.asset_id})
     tables.sort(key=lambda item: _media_order_key(item, prefer="table"))
     return {"figures": figures, "tables": tables}
 
@@ -1991,6 +2073,7 @@ def get_report(document_id: int, session: Session = Depends(get_session)):
     ).first()
     summary_payload = report.payload if report else None
     summary_json, summary_version, sectioned_report_version = _parse_summary_payload(summary_payload)
+    complete_citation(session, document, summary_json)
     analysis_diagnostics = _load_analysis_diagnostics(document_id)
     latency_profile = _load_latency_profile(document_id, analysis_diagnostics)
     invalid_reason = _openai_report_invalid_reason(summary_json or {}, analysis_diagnostics)
@@ -2056,7 +2139,7 @@ def get_report_summary(document_id: int, session: Session = Depends(get_session)
     report_warnings = _report_warning_messages(summary_json, analysis_diagnostics)
     synthesis_summary = _synthesis_evidence_summary_fields(summary_json)
     if invalid_reason:
-        provider_key = settings.llm_provider_normalized
+        provider_key = _report_provider(summary_json, analysis_diagnostics)
         validity_capabilities = {"analysis_valid": False}
         if provider_key:
             validity_capabilities[f"{provider_key}_valid"] = False
@@ -2322,6 +2405,7 @@ def export_report(document_id: int, session: Session = Depends(get_session)):
     ).first()
     summary_payload = report.payload if report else None
     summary_json, summary_version, sectioned_report_version = _parse_summary_payload(summary_payload)
+    complete_citation(session, document, summary_json)
     analysis_diagnostics = _load_analysis_diagnostics(document_id)
 
     return {

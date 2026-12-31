@@ -208,3 +208,44 @@ def test_invalid_report_reason_does_not_hide_local_fallback_blocker_when_diagnos
         invalid_report_reason(validity, provider="local")
         == "Local model analysis used fallback outputs, so rerun after local model and GPU diagnostics are clean."
     )
+
+
+def test_required_narrative_rejects_all_errors_and_unusable_output():
+    for provider in ("local", "openai"):
+        for synthesis in (
+            {"narrative_synthesis_deep_errors": 2},
+            {"narrative_synthesis_applied": False},
+        ):
+            result = build_run_validity(
+                diagnostics={
+                    "model_usage": {"text_calls": 1},
+                    "synthesis_diagnostics": {
+                        "narrative_synthesis_required": True,
+                        "narrative_synthesis_deep_calls": 2,
+                        **synthesis,
+                    },
+                },
+                provider=provider,
+            )
+            assert result["benchmark_valid"] is False
+            assert "narrative_synthesis_unusable" in result["reasons"]
+            assert "no usable" in invalid_report_reason(result, provider=provider)
+
+
+def test_accepted_narrative_allows_secondary_failure_but_not_an_unrelated_error():
+    diagnostics = {
+        "model_usage": {"text_calls": 1, "deep_errors": 1},
+        "synthesis_diagnostics": {
+            "narrative_synthesis_required": True,
+            "narrative_synthesis_deep_calls": 2,
+            "narrative_synthesis_deep_errors": 1,
+            "narrative_synthesis_applied": True,
+        },
+        "stage_model_usage": {"synthesis": {"deep_errors": 1}},
+    }
+    for provider in ("local", "openai"):
+        result = build_run_validity(diagnostics=diagnostics, provider=provider)
+        assert result["valid"]
+        assert "synthesis_partial_failure" in result["warning_reasons"]
+    diagnostics["stage_model_usage"]["reconcile"] = {"deep_errors": 1}
+    assert not build_run_validity(diagnostics=diagnostics, provider="openai")["valid"]

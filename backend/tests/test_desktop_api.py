@@ -565,6 +565,7 @@ def test_report_summary_includes_methods_card(client: TestClient) -> None:
 
 def test_report_summary_uses_analysis_diagnostics_validity(client: TestClient, monkeypatch) -> None:
     monkeypatch.setattr(api_routes.settings, "llm_provider", "openai")
+    monkeypatch.setattr(api_routes.settings, "openai_api_calls_enabled", True)
     monkeypatch.setattr(
         api_routes,
         "_load_analysis_diagnostics",
@@ -926,6 +927,19 @@ def test_media_endpoint_sorts_assets_by_ordinal_number(client: TestClient) -> No
     assert linked["legend_source"] in {"missing", "ocr", "linked_text"}
 
 
+def test_table_images_only_replace_matching_text_copies():
+    row = dict(chunk_id=1, page=3, caption="Table 1 : Groups", source="grobid_tei_table_figure",
+               table_preview={"columns": ["Group"]})
+    image = dict(chunk_id=2, page=3, caption="TABLE 1. Groups", source="pdffigures2", image_url="/image")
+    assets = {1: 10, 2: 10}
+    result = api_routes._prefer_table_images([row, image.copy()], assets)
+    assert result == [dict(image, table_preview=row["table_preview"])]
+    for change in ({"page": 4}, {"caption": "Table 1a"}, {"caption": "Table 1.2"},
+                   {"caption": "Unknown"}, {"image_url": ""}):
+        assert len(api_routes._prefer_table_images([row, {**image, **change}], assets)) == 2
+    assert len(api_routes._prefer_table_images([row, image], {1: 10, 2: 11})) == 2
+
+
 def test_media_legend_uses_ocr_when_caption_unavailable() -> None:
     chunk = Chunk(
         document_id=1,
@@ -984,6 +998,7 @@ def test_load_source_figure_legend_maps_normalizes_tokens(tmp_path, monkeypatch)
 
 def test_openai_report_invalid_reason_detects_model_errors(monkeypatch) -> None:
     monkeypatch.setattr(api_routes.settings, "llm_provider", "openai")
+    monkeypatch.setattr(api_routes.settings, "openai_api_calls_enabled", True)
     summary = {
         "analysis_diagnostics": {
             "diagnostics": {
@@ -999,6 +1014,7 @@ def test_openai_report_invalid_reason_detects_model_errors(monkeypatch) -> None:
 
 def test_openai_report_invalid_reason_detects_invalid_key_fallback(monkeypatch) -> None:
     monkeypatch.setattr(api_routes.settings, "llm_provider", "openai")
+    monkeypatch.setattr(api_routes.settings, "openai_api_calls_enabled", True)
     summary = {
         "uncertainty_gaps": [
             "Text LLM stage failed in isolated subprocess; used deterministic section extraction fallback "
@@ -1009,3 +1025,8 @@ def test_openai_report_invalid_reason_detects_invalid_key_fallback(monkeypatch) 
     reason = api_routes._openai_report_invalid_reason(summary)
 
     assert "OpenAI model calls failed" in reason
+
+
+def test_model_confidence_cleanup_preserves_reported_percentages():
+    text = "Of 80 participants, 60 (75%) completed follow-up. (model confidence 91%)"
+    assert api_routes._strip_confidence_tag(text) == "Of 80 participants, 60 (75%) completed follow-up."

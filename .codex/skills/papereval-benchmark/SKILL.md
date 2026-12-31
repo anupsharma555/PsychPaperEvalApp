@@ -1,6 +1,6 @@
 ---
 name: papereval-benchmark
-description: Repo-specific benchmark and reference-evaluation workflow for PsychPaperEvalApp. Use when running or refining the single-paper or multi-paper benchmark, validating benchmark manifests, comparing app output against reference markdown, creating or reviewing Codex-assisted reference summaries, checking release/deep/smoke benchmark readiness, or evaluating parser/prompt/model/provider changes across the paper corpus.
+description: Repo-specific benchmark and reference-evaluation workflow for PsychPaperEvalApp. Use when running or refining the single-paper or multi-paper benchmark, validating benchmark manifests, comparing app output against reference markdown, creating or reviewing Codex-assisted reference summaries, checking release/deep/smoke benchmark readiness, or evaluating parser/prompt/local-model changes across the paper corpus.
 ---
 
 # PaperEval Benchmark
@@ -17,7 +17,8 @@ Use this skill for corpus-level evidence and release-readiness. Use `papereval-r
 6. Use `--mode single` or `--single` for one-paper random checks across the gold-standard corpus. Single mode is diagnostic by default when it samples `diagnostic_coverage` papers.
 7. Treat `diagnostic_coverage` cases as coverage/backlog until reviewed reference markdown exists. `--fail-on-incompatible` is for release-gate failures; add `--fail-on-diagnostic` only when diagnostic coverage failures should fail the command.
 8. Active runs must pass runtime and surface preflight checks before upload unless an explicit diagnostic override is used.
-9. Normal active benchmark runs must use the local LLM provider. The gold standards are Codex-assisted reference targets, but the app output under test should be local-provider output unless the user explicitly asks for an OpenAI/provider-comparison run.
+9. Routine benchmarks stay local. Separate authorized hosted diagnostics from release scores.
+10. For OCR-only review, use `.venv/bin/python scripts/check_pdf_corpus.py 'test/*.pdf' --all-pages --workers 3`. Inspect the review queue, compare the rendered source and recheck one paper with `--paper SHA_PREFIX --page N` instead of `--all-pages`. Check signs, decimals and panel associations. Keep pages without native text unscored until visually reviewed. Use `.venv/bin/python scripts/compare_ocr_layouts.py` for the two reviewed layouts. Neither command runs synthesis.
 
 For the full procedure, scoring boundaries, and reference-authoring rules, read `references/benchmark-workflow.md`.
 
@@ -100,4 +101,4 @@ For an isolated web/API run managed by the helper:
 .venv/bin/python .codex/skills/papereval-benchmark/scripts/papereval_benchmark_qa.py --active-run --surface web --start-app --stop-app --llm-provider local --tier smoke --max-concurrent 1 --queue-timeout 600 --fail-on-incompatible
 ```
 
-Do not run live model/API benchmarks unless the user asked for execution or the task clearly requires it. Record whether failures are release-gate failures, diagnostic findings, runtime preflight failures, or surface preflight failures.
+Do not run active local-model benchmarks unless the user asked for execution or the task clearly requires it. Record whether failures are release-gate failures, diagnostic findings, runtime preflight failures, or surface preflight failures.

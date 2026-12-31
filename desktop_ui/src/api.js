@@ -101,20 +101,25 @@ export async function fetchRuntimeEvents({ since, limit = 25 } = {}) {
   return apiRequest(`/runtime/events?${params.toString()}`);
 }
 
-export async function submitFromUrl(url, doi) {
+function providerHeaders(provider) {
+  return provider === "openai" ? { "X-PaperEval-Provider": "openai" } : {};
+}
+
+export async function submitFromUrl(url, doi, provider) {
   return apiRequest("/documents/from-url", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...providerHeaders(provider) },
     body: JSON.stringify({ url, doi: doi || null, fetch_supplements: true }),
   });
 }
 
-export async function submitFromUpload(mainFile, supplements = []) {
+export async function submitFromUpload(mainFile, supplements = [], provider) {
   const formData = new FormData();
   formData.append("main_file", mainFile);
   supplements.forEach((file) => formData.append("supp_files", file));
   return apiRequest("/documents/upload", {
     method: "POST",
+    headers: providerHeaders(provider),
     body: formData,
   });
 }

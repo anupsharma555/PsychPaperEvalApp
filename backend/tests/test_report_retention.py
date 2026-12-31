@@ -6,9 +6,16 @@ from pathlib import Path
 
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.db.models import Document, Report
 from app.services.report_retention import enforce_report_retention, save_report_export, saved_reports_dir
+
+
+def test_automatic_report_deletion_requires_opt_in(monkeypatch) -> None:
+    monkeypatch.delenv("REPORT_RETENTION_ENABLED", raising=False)
+    assert not Settings(_env_file=None).report_retention_enabled
+    monkeypatch.setenv("REPORT_RETENTION_ENABLED", "true")
+    assert Settings(_env_file=None).report_retention_enabled
 
 
 def test_retention_keeps_max_ten_live_reports(tmp_path, monkeypatch) -> None:

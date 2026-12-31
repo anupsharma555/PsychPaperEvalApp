@@ -48,7 +48,22 @@ def test_local_provider_defaults_to_evidence_first_analysis() -> None:
 
 
 def test_local_evidence_first_does_not_disable_openai_deep_defaults() -> None:
-    openai = Settings(llm_provider="openai", analysis_local_evidence_first_enabled=True)
+    openai = Settings(
+        llm_provider="openai",
+        openai_api_calls_enabled=True,
+        analysis_local_evidence_first_enabled=True,
+    )
 
     assert openai.analysis_local_evidence_first_active is False
     assert openai.effective_analysis_nontext_llm_enabled is True
+
+
+def test_openai_provider_without_api_gate_stays_local() -> None:
+    openai = Settings(
+        llm_provider="openai",
+        psychpaper_openai_api_key="OPENAI_API_KEY_FOR_TESTS",
+    )
+
+    assert openai.llm_provider_normalized == "local"
+    assert openai.resolved_openai_api_key == ""
+    assert openai.openai_configured is False

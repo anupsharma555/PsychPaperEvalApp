@@ -14,10 +14,12 @@ def _backend_launch_block() -> str:
     return source[start:end]
 
 
-def test_desktop_shell_forces_local_backend_provider() -> None:
+def test_desktop_shell_uses_project_provider_without_inheriting_keys() -> None:
     launch_block = _backend_launch_block()
 
     assert '.arg("--llm-provider")' in launch_block
-    assert '.arg("local")' in launch_block
-    assert '.env("LLM_PROVIDER", "local")' in launch_block
+    assert '.arg("auto")' in launch_block
+    assert '.env_remove("OPENAI_API_KEY")' in launch_block
+    assert '.env_remove("PSYCHPAPER_OPENAI_API_KEY")' in launch_block
+    assert '.arg("--force")' not in launch_block
     assert "PAPER_EVAL_CLAIM_GROBID_ON_START" not in launch_block

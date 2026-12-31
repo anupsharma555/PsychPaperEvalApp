@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -20,7 +21,7 @@ from sqlmodel import Session
 from app.core.config import settings
 from app.db.models import Asset, Chunk
 from app.services.author_utils import normalize_author_name, sanitize_author_list
-from app.services.analysis.ocr import ocr_image_text, ocr_image_words
+from app.services.analysis.ocr import OCRResult, ocr_image_text, recognize_image, tesseract_path
 from app.services.analysis.media_cleaning import clean_figure_caption, clean_figure_ocr_text
 from app.services.analysis.utils import extract_refs_from_text
 from app.services.storage import artifacts_dir
@@ -240,6 +241,32 @@ def _split_structured_abstract(text: str) -> list[tuple[str, str]]:
     return out or [("abstract", clean)]
 
 
+_OCR_HEADING = re.compile(
+    r"^(?:\d+\.?\s+)?(abstract|introduction|background|objective|methods?|materials and methods|"
+    r"results?|discussion|conclusions?|limitations)(?:\s*:|\s*$)",
+    re.IGNORECASE,
+)
+
+
+def _ocr_page_blocks(lines: list[str], page: int | None) -> Iterable[tuple[str, str]]:
+    """Separate explicit headings and keep page text inside analysis prompt bounds."""
+    title = f"Page {page}"
+    block: list[str] = []
+    length = 0
+    for line in lines:
+        heading = _OCR_HEADING.match(line)
+        if block and (heading or length + len(line) > 3000):
+            yield title, " ".join(block)
+            block = []
+            length = 0
+        if heading:
+            title = heading.group(1)
+        block.append(line)
+        length += len(line) + 1
+    if block:
+        yield title, " ".join(block)
+
+
 def parse_pdf_validated(
     session: Session,
     document_id: int,
@@ -248,19 +275,24 @@ def parse_pdf_validated(
     counts: dict[str, int],
 ) -> dict[str, int]:
     _validate_stack()
-    tei_xml = _grobid_fulltext(path)
-    meta = _extract_tei_metadata(tei_xml)
-    if meta:
-        chunk = Chunk(
-            document_id=document_id,
-            asset_id=asset.id,
-            anchor="meta:tei",
-            modality="meta",
-            content=json.dumps(meta),
-            meta=None,
-        )
-        session.add(chunk)
-    text_blocks = _tei_to_text_chunks(tei_xml)
+    native = settings.parser_engine == "native"
+    if native:
+        from app.services.native_pdf import native_text_blocks
+        from app.services.paper_identity import extract_paper_identity
+
+        tei_xml = ""
+        meta = {"source": "pdftotext"}
+        if asset.kind == "main":
+            meta.update(extract_paper_identity(path))
+        text_blocks = native_text_blocks(path)
+        if text_blocks:
+            first_meta = json.loads(text_blocks[0].get("meta") or "{}")
+            if first_meta.get("paper_title"):
+                meta.setdefault("title", first_meta["paper_title"])
+    else:
+        tei_xml = _grobid_fulltext(path)
+        meta = _extract_tei_metadata(tei_xml)
+        text_blocks = _tei_to_text_chunks(tei_xml)
     for idx, text_block in enumerate(text_blocks):
         chunk = Chunk(
             document_id=document_id,
@@ -273,19 +305,57 @@ def parse_pdf_validated(
         session.add(chunk)
         counts["text"] += 1
 
-    for table_asset in _tei_table_text_extract(tei_xml):
+    for table_asset in _tei_table_text_extract(tei_xml) if tei_xml else []:
         _store_table_text(session, document_id, asset, table_asset)
         counts["table"] += 1
 
-    figures = _pdffigures2_extract(path, document_id)
+    figures = _pdffigures2_extract(path, document_id) if tei_xml or text_blocks else []
+    if native and text_blocks:
+        _recover_native_tables(path, figures, artifacts_dir(document_id) / "native_tables" / f"asset_{asset.id}")
     if not figures:
-        figures = _tei_figure_legend_extract(tei_xml, pdf_path=path, document_id=document_id)
+        if tei_xml:
+            figures = _tei_figure_legend_extract(tei_xml, pdf_path=path, document_id=document_id)
         figures = _merge_figure_assets(figures, _figure_assets_from_text_chunks(text_blocks))
-    if not figures:
-        figures = _fallback_page_images(path, document_id)
+    if text_blocks and asset.kind == "main":
+        figures.extend(_recover_missing_figures(
+            path, figures, artifacts_dir(document_id) / "figure_pages" / f"asset_{asset.id}"
+        ))
+    parse_ocr = settings.figure_ocr_enabled and settings.figure_ocr_parse_enabled
+    # The figure analyzer deliberately skips full-page rasters. Preserve the
+    # page as text evidence only when the scholarly parser produced no text.
+    needs_page_text = not text_blocks and parse_ocr
+    image_pages = _image_only_pages(path) if text_blocks and parse_ocr else []
+    omitted = 0
+    if image_pages:
+        covered = {fig.page for fig in figures if fig.path}
+        pending = [n for n in image_pages if n not in covered]
+        limit = max(0, settings.ocr_max_pages)
+        pages = _fallback_page_images(path, document_id, asset.id, for_text=False, selected=pending[:limit])
+        figures.extend(pages)
+        omitted = len(pending) - len(pages)
+        if omitted:
+            meta.update(
+                quality_flags=["incomplete_image_page_ocr"],
+                image_pages_omitted=omitted,
+                ocr_max_pages=limit,
+            )
+    elif not figures or needs_page_text:
+        figures.extend(_fallback_page_images(path, document_id, asset.id, for_text=needs_page_text))
+    if meta:
+        session.add(Chunk(
+            document_id=document_id,
+            asset_id=asset.id,
+            anchor="meta:native" if native else "meta:tei",
+            modality="meta",
+            content=json.dumps(meta),
+        ))
     for fig in figures:
         if fig.path and fig.fig_type and fig.fig_type.lower() == "table":
-            table_df = _table_from_image(fig.path)
+            native_rows = fig.meta.get("native_rows")
+            if native_rows:
+                table_df = pd.DataFrame({"table_text": native_rows})
+            else:
+                table_df = _table_from_image(fig.path, review=not image_pages)
             if table_df is None:
                 continue
             _store_table(
@@ -293,24 +363,65 @@ def parse_pdf_validated(
                 document_id,
                 asset,
                 table_df,
-                f"table:{fig.path.stem}",
+                f"table:{fig.meta['table_id']}" if native_rows else f"table:{fig.path.stem}",
                 extra_meta={
                     "caption": fig.caption,
                     "source": fig.meta.get("source") or "pdffigures2",
                     "asset_kind": asset.kind,
                     "table_image_path": str(fig.path.resolve()),
+                    "ocr_source": table_df.attrs.get("ocr_source"),
+                    "ocr_review": table_df.attrs.get("ocr_review"),
                     "page": fig.page,
-                    "figure_id": _normalize_figure_id(fig.caption or fig.path.stem),
-                    "quality_flags": [],
+                    "figure_id": None if native_rows else _normalize_figure_id(fig.caption or fig.path.stem),
+                    "quality_flags": ["text_backed_table"] if native_rows else [],
+                    **({"table_id": fig.meta["table_id"], "pages": fig.meta["pages"]} if native_rows else {}),
                 },
             )
             counts["table"] += 1
             continue
 
         source = str(fig.meta.get("source") or "pdffigures2")
-        ocr_text = clean_figure_ocr_text(_ocr_text_doctr(fig.path)) if fig.path and settings.figure_ocr_parse_enabled else ""
+        page_image = fig.fig_type == "page"
+        caption_page = source == "pdf_caption_page"
+        labels_only = page_image and bool(image_pages) and not caption_page
+        ocr = OCRResult()
+        if fig.path and parse_ocr and not caption_page:
+            ocr = recognize_image(
+                fig.path,
+                layout="page" if page_image else "figure",
+                review=not image_pages and (not page_image or needs_page_text),
+            )
+        ocr_text = ocr.text(settings.figure_ocr_max_chars) if labels_only else clean_figure_ocr_text(ocr.text())
+        if page_image and needs_page_text and not ocr.lines:
+            raise RuntimeError(
+                f"No readable text from page {fig.page} during OCR. "
+                "Check the scan or provide a searchable PDF."
+            )
+        blocks = _ocr_page_blocks(ocr.lines, fig.page) if page_image and needs_page_text else ()
+        for index, (title, content) in enumerate(blocks):
+            session.add(
+                Chunk(
+                    document_id=document_id,
+                    asset_id=asset.id,
+                    anchor=f"ocr:{asset.id}:page:{fig.page}:{index}",
+                    modality="text",
+                    content=content,
+                    meta=json.dumps(
+                        {
+                            **fig.meta,
+                            "ocr_source": ocr.source,
+                            "ocr_review": ocr.review,
+                            "page": fig.page,
+                            "section_raw_title": title,
+                            "section_norm": _normalize_section_title(title),
+                            "quality_flags": ["ocr_page_text"],
+                        }
+                    ),
+                )
+            )
+            counts["text"] += 1
         clean_caption = clean_figure_caption(fig.caption)
-        refs = extract_refs_from_text(f"{clean_caption or ''} {ocr_text or ''}")
+        refs = set() if labels_only else extract_refs_from_text(f"{clean_caption or ''} {ocr_text or ''}")
         figure_id = (
             _normalize_figure_id(clean_caption or (fig.path.stem if fig.path else ""))
             or str(fig.meta.get("figure_id") or "").strip()
@@ -326,11 +437,19 @@ def parse_pdf_validated(
             "asset_kind": asset.kind,
             "figure_refs": sorted(refs),
             "figure_id": figure_id,
-            "quality_flags": [],
-            "ocr_source": "doctr" if ocr_text else None,
+            "quality_flags": ["unverified_image_labels"] if labels_only else [],
+            "ocr_source": ocr.source if ocr_text else None,
+            "ocr_review": ocr.review,
         }
         if fig.path:
             meta_obj["path"] = str(fig.path.resolve())
+        if caption_page:
+            meta_obj["quality_flags"].append("full_page_preview")
+        if labels_only and not ocr_text:
+            meta_obj["quality_flags"].append("no_readable_labels")
+        if labels_only and omitted:
+            meta_obj["quality_flags"].append("incomplete_image_page_ocr")
+            meta_obj["image_pages_omitted"] = omitted
         if ocr_text:
             meta_obj["ocr_text"] = ocr_text
         anchor_suffix = _safe_anchor_suffix(figure_id or (fig.path.stem if fig.path else f"tei_{counts['figure'] + 1}"))
@@ -442,34 +561,87 @@ def _extract_tei_metadata(tei_xml: str) -> dict[str, Any]:
     return {k: v for k, v in meta.items() if v}
 
 
-def _fallback_page_images(pdf_path: Path, document_id: int) -> list[FigureAsset]:
+def _image_only_pages(path: Path) -> list[int]:
+    """Find nonblank raster pages omitted by a partial scholarly text parse."""
+    pages = []
     try:
         import pypdfium2 as pdfium
+
+        with closing(pdfium.PdfDocument(str(path))) as pdf:
+            for index in range(len(pdf)):
+                with closing(pdf[index]) as page, closing(page.get_textpage()) as text:
+                    if text.count_chars() > 64 or text.get_text_bounded().strip():
+                        continue
+                    if not any(page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE])):
+                        continue
+                    # An empty scan can still be a full-page white raster.
+                    with closing(page.render(scale=128 / max(page.get_size()))) as bitmap:
+                        low, high = bitmap.to_pil().convert("L").getextrema()
+                        if low != high:
+                            pages.append(index + 1)
     except Exception:
+        # Do not block existing text extraction for PDFs unsupported by PDFium.
+        return pages
+    return pages
+
+
+def _fallback_page_images(
+    pdf_path: Path,
+    document_id: int,
+    asset_id: int | None,
+    *,
+    for_text: bool,
+    selected: list[int] | None = None,
+) -> list[FigureAsset]:
+    if selected == []:
+        return []
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        if for_text:
+            raise RuntimeError("Page OCR requires pypdfium2.") from None
         return []
     fig_dir = artifacts_dir(document_id) / "figures_fallback"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    pdf = pdfium.PdfDocument(str(pdf_path))
-    total_pages = len(pdf)
-    max_pages = min(settings.figure_fallback_max_pages, total_pages)
     figures: list[FigureAsset] = []
-    for i in range(max_pages):
-        try:
-            page = pdf.get_page(i)
-            pil = page.render(scale=settings.figure_fallback_scale).to_pil()
-            image_path = fig_dir / f"page_{i + 1}.png"
-            pil.save(image_path, "PNG")
-            figures.append(
-                FigureAsset(
-                    path=image_path,
-                    caption=f"Page {i + 1} raster fallback",
-                    fig_type="page",
-                    page=i + 1,
-                    meta={"source": "page_raster_fallback"},
-                )
+    with closing(pdfium.PdfDocument(str(pdf_path))) as pdf:
+        total_pages = len(pdf)
+        max_pages = min(settings.ocr_max_pages if for_text else settings.figure_fallback_max_pages, total_pages)
+        if for_text and total_pages > max_pages:
+            raise RuntimeError(
+                f"No extracted text. Page OCR would omit part of this {total_pages}-page file. "
+                "Provide a searchable PDF or increase OCR_MAX_PAGES."
             )
-        except Exception:
-            continue
+        page_numbers = selected if selected is not None else range(1, max_pages + 1)
+        for number in page_numbers:
+            i = number - 1
+            try:
+                with closing(pdf.get_page(i)) as page:
+                    # Higher resolution helps distinguish small decimals and
+                    # superscripts. Bound the raster size for oversized pages.
+                    scale = settings.figure_fallback_scale
+                    if for_text:
+                        scale = max(scale, 3.0)
+                    width, height = page.get_size()
+                    scale = min(scale, 4800 / max(width, height))
+                    image_path = fig_dir / f"asset_{asset_id}_page_{number}.png"
+                    with closing(page.render(scale=scale)) as bitmap:
+                        bitmap.to_pil().save(image_path, "PNG")
+                figures.append(
+                    FigureAsset(
+                        path=image_path,
+                        caption=(
+                            f"Page {number} (unverified image labels)"
+                            if selected is not None else f"Page {number} raster fallback"
+                        ),
+                        fig_type="page",
+                        page=number,
+                        meta={"source": "page_raster_fallback", "total_pages": total_pages},
+                    )
+                )
+            except Exception as exc:
+                if for_text:
+                    raise RuntimeError(f"Could not render page {number} for OCR.") from exc
     return figures
 
 
@@ -759,10 +931,15 @@ def _page_from_first_descendant_coords(node: Any) -> int | None:
 
 
 def _validate_stack() -> None:
-    _check_grobid()
+    if settings.parser_engine != "native":
+        _check_grobid()
     _require_pdffigures2()
-    _require_tatr()
-    _require_doctr()
+    # Avoid loading both PyTorch model stacks on every text-only paper.
+    # The table detector validates its imports when a raster table is found.
+    if not tesseract_path():
+        if settings.ocr_engine == "tesseract":
+            raise RuntimeError("Tesseract OCR requires the executable and FIGURE_OCR_LANGS=en.")
+        _require_doctr()
 
 
 def _check_grobid() -> None:
@@ -801,17 +978,6 @@ def _require_pdffigures2() -> None:
     )
 
 
-def _require_tatr() -> None:
-    try:
-        import torch  # noqa: F401
-        from transformers import AutoImageProcessor, TableTransformerForObjectDetection  # noqa: F401
-    except Exception as exc:
-        raise RuntimeError(
-            "Table Transformer requires torch + transformers. "
-            "Install backend requirements and retry."
-        ) from exc
-
-
 def _require_doctr() -> None:
     if not settings.doctr_enabled:
         raise RuntimeError("docTR is disabled (DOCTR_ENABLED=false).")
@@ -824,13 +990,95 @@ def _require_doctr() -> None:
         ) from exc
 
 
+_PERMISSIONS_SHEET_START = "since january 2020 elsevier has created a covid-19 resource centre"
+
+
+def _publisher_cover_page_count(pdf_path: Path) -> int | None:
+    """Return the PDF length only for a standalone publisher permissions sheet."""
+    try:
+        import pypdfium2 as pdfium
+
+        with closing(pdfium.PdfDocument(str(pdf_path))) as pdf:
+            if len(pdf) < 2:
+                return None
+            with closing(pdf[0]) as page, closing(page.get_textpage()) as text:
+                if text.count_chars() > 1200:
+                    return None
+                cover = " ".join(text.get_text_bounded().lower().split())
+            if not (
+                cover.startswith(_PERMISSIONS_SHEET_START)
+                and "hereby grants permission" in cover
+                and cover.endswith("the covid-19 resource centre remains active.")
+                and not re.search(r"\b(?:abstract|introduction|doi)\b", cover)
+            ):
+                return None
+            with closing(pdf[1]) as page, closing(page.get_textpage()) as text:
+                if "abstract" in "".join(text.get_text_bounded().lower().split()):
+                    return len(pdf)
+    except Exception:
+        # This is an optional preflight. GROBID may still read a PDF that
+        # PDFium cannot open or whose text layer is unavailable.
+        return None
+    return None
+
+
+def _restore_grobid_pages(tei_xml: str, page_count: int) -> str | None:
+    """GROBID 0.8.2 numbers both surfaces and coordinates relative to start."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(tei_xml)
+    except ET.ParseError:
+        return None
+    surfaces = root.findall(".//{*}surface")
+    pages = [node.get("n") for node in surfaces]
+    if pages == [str(i) for i in range(2, page_count + 1)]:
+        return tei_xml
+    if pages != [str(i) for i in range(1, page_count)]:
+        # Unknown page mapping or incomplete output. Retry the entire PDF.
+        return None
+    for number, node in enumerate(surfaces, 2):
+        node.set("n", str(number))
+    for node in root.iterfind(".//*[@coords]"):
+        restored = []
+        for box in node.get("coords").split(";"):
+            page, sep, position = box.partition(",")
+            if not sep or not page.isdecimal() or not 1 <= int(page) < page_count:
+                return None
+            restored.append(f"{int(page) + 1},{position}")
+        node.set("coords", ";".join(restored))
+    return ET.tostring(root, encoding="unicode")
+
+
 def _grobid_fulltext(pdf_path: Path) -> str:
+    page_count = _publisher_cover_page_count(pdf_path)
+    if page_count:
+        response = _request_grobid(pdf_path, start=2)
+        if response.status_code == 200:
+            restored = _restore_grobid_pages(response.text, page_count)
+            if restored is not None:
+                return restored
+        elif response.status_code not in {204, 400, 422}:
+            raise RuntimeError(f"GROBID error {response.status_code}: {response.text[:200]}")
+
+    response = _request_grobid(pdf_path)
+    if response.status_code == 204 and settings.figure_ocr_enabled and settings.figure_ocr_parse_enabled:
+        return ""
+    if response.status_code != 200:
+        raise RuntimeError(f"GROBID error {response.status_code}: {response.text[:200]}")
+    return response.text
+
+
+def _request_grobid(pdf_path: Path, *, start: int | None = None) -> httpx.Response:
     url = settings.grobid_url.rstrip("/") + "/api/processFulltextDocument"
-    fields: list[tuple[str, str]] = []
-    if settings.grobid_consolidate_header:
-        fields.append(("consolidateHeader", "1"))
-    if settings.grobid_consolidate_citations:
-        fields.append(("consolidateCitations", "1"))
+    # Explicit zeroes avoid a server default enabling external metadata lookup.
+    fields = [
+        ("consolidateHeader", "1" if settings.grobid_consolidate_header else "0"),
+        ("consolidateCitations", "1" if settings.grobid_consolidate_citations else "0"),
+        ("consolidateFunders", "0"),
+    ]
+    if start:
+        fields.append(("start", str(start)))
     if settings.grobid_include_coordinates:
         fields.append(("teiCoordinates", "figure"))
         fields.append(("teiCoordinates", "ref"))
@@ -842,18 +1090,18 @@ def _grobid_fulltext(pdf_path: Path) -> str:
         ]
         for key, value in fields:
             files.append((key, (None, value, None)))
-        response = httpx.post(
+        return httpx.post(
             url,
             files=files,
             timeout=settings.grobid_timeout_sec,
         )
-    if response.status_code != 200:
-        raise RuntimeError(f"GROBID error {response.status_code}: {response.text[:200]}")
-    return response.text
 
 
 def _tei_to_text_chunks(tei_xml: str) -> list[dict[str, Any]]:
     import xml.etree.ElementTree as ET
+
+    if not tei_xml:
+        return []
 
     def _clean(text: str) -> str:
         return " ".join(text.split()).strip()
@@ -967,6 +1215,340 @@ def _tei_to_text_chunks(tei_xml: str) -> list[dict[str, Any]]:
     return chunks
 
 
+_Box = tuple[float, float, float, float]
+
+
+def _table_bounds(paths: list[_Box], label: _Box, width: float) -> tuple[_Box, bool] | None:
+    """Identify full-width tables with shaded bands or a ruled column header."""
+    left, _, _, bottom = label
+    nearby = sorted(
+        (box for box in paths if abs(box[0] - left) <= 3 and 0 < box[1] - bottom <= 24),
+        key=lambda box: box[1],
+    )
+    for x, top, right, end in nearby:
+        if right - x >= width * 0.6 and end - top > 8:
+            # A shaded header and a second identically aligned body band.
+            bands = [
+                b for a, y, c, b in paths
+                if end < y <= end + 180 and b - y > 8 and abs(a - x) < 2 and abs(c - right) < 2
+            ]
+            if len(bands) == 1:
+                return (x, top, right, bands[0]), False
+        if end - top < 2:
+            # Adjacent column rules under the caption, followed by a single
+            # closing rule that spans all columns.
+            segments = sorted((a, c) for a, y, c, b in paths if abs(y - top) < 1 and b - y < 2)
+            if len(segments) < 2 or any(abs(c - a) > 2 for (_, c), (a, _) in zip(segments, segments[1:])):
+                continue
+            right = segments[-1][1]
+            ends = [
+                b for a, y, c, b in paths
+                if y > top + 20 and b - y < 2 and abs(a - x) < 2 and abs(c - right) < 2
+            ]
+            if ends and right - x >= width * 0.6:
+                return (x, top, right, min(ends)), True
+    return None
+
+
+def _table_note_end(text: Any, left: float, bottom: float) -> float:
+    """Include contiguous notes, stopping before the next caption or prose."""
+    lines = sorted(
+        (b, d, a, c) for a, b, c, d in (text.get_rect(i) for i in range(text.count_rects()))
+        if left - 2 <= a <= left + 8 and bottom - 120 < b < d <= bottom
+    )
+    end = bottom
+    for b, d, a, c in reversed(lines):
+        if end - d > 8 or d - b > 8:
+            break
+        if end == bottom and not re.match(r"^(?:[a-z]$|Abbreviations:|Note:)", text.get_text_bounded(a, b, c, d).strip()):
+            break
+        end = min(end, b)
+    return end
+
+
+def _native_table_parts(
+    pdf: Any, index: int, box: _Box, *, rotated: bool, ruled: bool
+) -> tuple[list[str], list[Image.Image]]:
+    """Read exact printed rows, joining subsequent pages only on identical headers."""
+    import pypdfium2 as pdfium
+
+    left, top, right, bottom = box
+    rows, parts = [], []
+    for number in range(index, min(index + 8, len(pdf))):
+        with closing(pdf[number]) as page, closing(page.get_textpage()) as text:
+            width, height = page.get_size()
+            if number != index:
+                lines = sorted(
+                    height - d for a, b, c, d in (
+                        obj.get_pos() for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_PATH])
+                    ) if abs(a - left) < 2 and abs(c - right) < 2 and d - b < 2
+                )
+                if len(lines) < 2 or lines[0] > height * 0.2:
+                    break
+                top, bottom = lines[:2]
+            x, y, x2, y2 = (top, left, bottom, right) if rotated else (left, height - bottom, right, height - top)
+            if not (0 <= x < x2 <= width and 0 <= y < y2 <= height):
+                break
+            if not rotated:
+                y = _table_note_end(text, x, y)
+            fragment = [s.strip() for s in text.get_text_bounded(x, y, x2, y2).splitlines() if s.strip()]
+            if not fragment:
+                break
+            if rows and (len(rows[0]) < 12 or rows[0] not in (fragment[0], " ".join(fragment[:2]))):
+                break
+            if not rows and (len(fragment) < 3 or sum(bool(re.search(r"\d.*\d", row)) for row in fragment) < 2):
+                break
+            rows.extend(fragment)
+            crop = tuple(max(0, margin - 2) for margin in (x, y, width - x2, height - y2))
+            scale = min(2.5, 2000 / max(width, height))
+            with closing(page.render(scale=scale, crop=crop)) as bitmap:
+                part = bitmap.to_pil().convert("RGB")
+            parts.append(part.transpose(Image.Transpose.ROTATE_270) if rotated else part)
+            if not ruled or rotated or bottom < height * 0.85:
+                break
+    return rows, parts
+
+
+def _matching_table_index(figures: list[FigureAsset], page: int, table_id: str) -> int | None:
+    for idx, fig in enumerate(figures):
+        if (fig.fig_type or "").lower() != "table" or fig.page != page:
+            continue
+        if _normalize_table_id(fig.caption or "") == table_id:
+            return idx
+    return None
+
+
+def _recover_native_tables(pdf_path: Path, figures: list[FigureAsset], output_dir: Path) -> None:
+    """Retain the detector for unknown layouts and raster-only tables."""
+    try:
+        import pypdfium2 as pdfium
+
+        with closing(pdfium.PdfDocument(str(pdf_path))) as pdf:
+            for index in range(len(pdf)):
+                with closing(pdf[index]) as page, closing(page.get_textpage()) as text:
+                    if page.get_rotation() or not re.search(r"(?im)^table\s+\d", text.get_text_bounded()):
+                        continue
+                    width, height = page.get_size()
+                    paths = [obj.get_pos() for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_PATH])]
+                    for i in range(text.count_rects()):
+                        rect = text.get_rect(i)
+                        marker = text.get_text_bounded(*rect).strip().rstrip(".:")
+                        if not re.fullmatch(r"Table\s+[1-9]\d{0,2}", marker, re.IGNORECASE):
+                            continue
+                        table_id = _normalize_table_id(marker)
+                        rotated = rect[3] - rect[1] > rect[2] - rect[0]
+
+                        def orient(box):
+                            a, b, c, d = box
+                            return (b, a, d, c) if rotated else (a, height - d, c, height - b)
+
+                        label = orient(rect)
+                        region = _table_bounds([orient(p) for p in paths], label, height if rotated else width)
+                        if not region:
+                            continue
+                        box, ruled = region
+                        x, top, right, _ = box
+                        match = _matching_table_index(figures, index + 1, table_id)
+                        if match is not None:
+                            # Only replace an existing image when both independent
+                            # detectors agree on the start and width of a ruled table.
+                            area = figures[match].meta.get("regionBoundary") or {}
+                            if not ruled or rotated or any(
+                                abs(area.get(key, -100) - value) > 5
+                                for key, value in (("x1", x), ("x2", right), ("y1", top))
+                            ):
+                                continue
+                        caption_box = (
+                            (label[1] - 1, x, top, right) if rotated
+                            else (x, height - top, right, height - label[1] + 1)
+                        )
+                        caption = " ".join(text.get_text_bounded(*caption_box).split())
+                        if len(caption) < 14 or _normalize_table_id(caption) != table_id:
+                            continue
+                        rows, parts = _native_table_parts(pdf, index, box, rotated=rotated, ruled=ruled)
+                        if not parts:
+                            continue
+                        image = Image.new("RGB", (max(im.width for im in parts), sum(im.height for im in parts)), "white")
+                        offset = 0
+                        for part in parts:
+                            image.paste(part, (0, offset))
+                            offset += part.height
+                        output_dir.mkdir(parents=True, exist_ok=True)
+                        path = output_dir / f"table_{table_id}_p{index + 1}.png"
+                        image.save(path, "PNG")
+                        recovered = FigureAsset(path, caption, "Table", index + 1, {
+                            "source": "pdf_native_table",
+                            "native_rows": rows,
+                            "table_id": table_id,
+                            "pages": list(range(index + 1, index + 1 + len(parts))),
+                        })
+                        if match is None:
+                            figures.append(recovered)
+                        else:
+                            figures[match] = recovered
+    except Exception:
+        # Native geometry is optional. Existing detector images remain usable.
+        return
+
+
+_FIGURE_CAPTION = re.compile(r"^fig(?:ure)?\.?\s+([1-9]\d{0,2})[.:]\s+", re.I)
+
+
+def _numbered_caption_excerpts(text: str) -> Iterable[tuple[str, str]]:
+    """Require a standalone caption header, never a running reference such as Fig. 1 shows."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        match = _FIGURE_CAPTION.match(line.strip())
+        if not match:
+            continue
+        body = line.strip()[match.end():]
+        if len(body) < 12:
+            continue
+        # Quote the opening sentence only. A subsequent equation or column
+        # may be flattened into unrelated prose by PDF text extraction.
+        for following in lines[index + 1:index + 4]:
+            if re.search(r"[.!?](?:\s|$)", body) or not following.strip() or _FIGURE_CAPTION.match(following.strip()):
+                break
+            body += " " + following.strip()
+        opening = re.split(r"(?<=[.!?])\s+", body, maxsplit=1)[0]
+        opening = re.sub(r"\x02\s*", "-", opening)
+        if opening[-1] not in ".!?":
+            opening += "…"
+        yield match[1], f"{match[0]}{opening}"
+
+
+def _recover_missing_figures(pdf_path: Path, figures: list[FigureAsset], output_dir: Path) -> list[FigureAsset]:
+    """Use an original page when a caption is certain but panel bounds are unknown."""
+    known = {
+        _normalize_figure_id(fig.caption or "") or str(fig.meta.get("figure_id") or "")
+        for fig in figures if (fig.fig_type or "").lower() != "table"
+    }
+    recovered = []
+    try:
+        import pypdfium2 as pdfium
+
+        with closing(pdfium.PdfDocument(str(pdf_path))) as pdf:
+            for index in range(len(pdf)):
+                with closing(pdf[index]) as page, closing(page.get_textpage()) as text:
+                    candidates = [(n, c) for n, c in _numbered_caption_excerpts(text.get_text_bounded()) if n not in known]
+                    if not candidates:
+                        continue
+                    # A second check in the native text rectangles rejects
+                    # matches formed by joining unrelated columns.
+                    markers = set()
+                    for i in range(text.count_rects()):
+                        rect = text.get_rect(i)
+                        marker = _FIGURE_CAPTION.match(text.get_text_bounded(*rect).strip())
+                        if marker:
+                            markers.add(marker[1])
+                    if not any(n in markers for n, _ in candidates):
+                        continue
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    target = output_dir / f"page_{index + 1}.png"
+                    with closing(page.render(scale=min(3.0, 3000 / max(page.get_size())))) as bitmap:
+                        bitmap.to_pil().save(target, "PNG")
+                    for number, caption in candidates:
+                        if number not in markers or number in known:
+                            continue
+                        known.add(number)
+                        recovered.append(FigureAsset(
+                            path=target,
+                            caption=f"{caption} [Full-page preview, p. {index + 1}]",
+                            fig_type="page",
+                            page=index + 1,
+                            meta={"source": "pdf_caption_page", "figure_id": number, "caption_excerpt": caption},
+                        ))
+    except Exception:
+        # Preserve existing detector output on unsupported files.
+        return recovered
+    return recovered
+
+
+def _repair_figure_crop(pdf_path: Path, figure: FigureAsset, output_dir: Path) -> None:
+    """Keep the detector crop unless an embedded panel and its marked note agree."""
+    if not figure.path or (figure.fig_type or "").lower() != "figure" or not figure.page:
+        return
+    caption = (figure.caption or "").strip()
+    if not re.search(r"[a-z]$", caption):
+        return
+    try:
+        import pypdfium2 as pdfium
+
+        cap, region = figure.meta["captionBoundary"], figure.meta["regionBoundary"]
+        left, right = cap["x1"], cap["x2"]
+        if cap["y2"] > region["y1"] + 2 or right - left < 100:
+            return
+        with closing(pdfium.PdfDocument(str(pdf_path))) as pdf, closing(pdf[figure.page - 1]) as page:
+            width, height = page.get_size()
+            if page.get_rotation() or not 0 < left < right < width:
+                return
+            panels = []
+            for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
+                x, y, x2, y2 = obj.get_pos()
+                if (
+                    x2 > region["x1"] and x < region["x2"]
+                    and height - y2 < region["y2"] and height - y > region["y1"]
+                ):
+                    panels.append((x, height - y2, x2, height - y))
+            if len(panels) != 1:
+                return
+            x, top, x2, bottom = panels[0]
+            # Allow a narrow space for vertical axis labels on either side.
+            if max(abs(x - left), abs(x2 - right), abs(top - region["y1"])) > 12 or bottom - top < 60:
+                return
+            if not cap["y2"] + 3 <= top <= cap["y2"] + 18:
+                return
+            with closing(page.get_textpage()) as text:
+                lines = []
+                adjacent = 0
+                marker = False
+                for i in range(text.count_rects()):
+                    a, b, c, d = text.get_rect(i)
+                    start, end = height - d, height - b
+                    if top < start < bottom and right < a < region["x2"] and c - a > 30:
+                        adjacent += 1
+                    if start < bottom or a < left - 2 or c > right + 2:
+                        continue
+                    if start - bottom <= 10 and abs(a - left) < 2 and c - a < 6 and d - b < 6:
+                        marker |= text.get_text_bounded(a, b, c, d).strip() == caption[-1]
+                    if c - a >= 20:
+                        lines.append((start, end))
+            if not marker:
+                return
+            # Several closely spaced, small-font lines followed by whitespace
+            # distinguish a figure note from the next paragraph.
+            last, count = bottom, 0
+            for start, end in sorted(lines):
+                if start - last > (6 if count else 10):
+                    break
+                if end - start > 8.5 or end - bottom > 120:
+                    return
+                count += int(start >= last)
+                last = max(last, end)
+            if count < 2:
+                return
+            bleed = region["x2"] > right + 30 and adjacent >= 3
+            missing_note = region["y2"] <= bottom + 3
+            if not (bleed or missing_note) or region["x1"] < left - 5:
+                return
+            if not bleed and region["x2"] > right + 5:
+                return
+            bounds = (min(left, x) - 2, top - 1, max(right, x2) + 2, last + 3)
+            x0, y0, x1, y1 = bounds
+            if min(x0, y0, width - x1, height - y1) < 0:
+                return
+            scale = min(3.0, 4800 / max(width, height))
+            target = output_dir / f"{figure.path.stem}-bounded.png"
+            with closing(page.render(scale=scale, crop=(x0, height - y1, width - x1, y0))) as bitmap:
+                bitmap.to_pil().save(target, "PNG")
+        figure.path = target
+        figure.meta["repaired_bounds_pdf_points"] = bounds
+        figure.caption = caption[:-1].rstrip()
+    except Exception:
+        # An optional refinement must never invalidate a usable extraction.
+        return
+
+
 def _pdffigures2_extract(pdf_path: Path, document_id: int) -> list[FigureAsset]:
     if settings.pdffigures2_cmd:
         cmd = [settings.pdffigures2_cmd]
@@ -1057,15 +1639,16 @@ def _pdffigures2_extract(pdf_path: Path, document_id: int) -> list[FigureAsset]:
         path = _resolve_render_path(render_url, output_dir)
         if path is None or not path.exists():
             continue
-        figures.append(
-            FigureAsset(
-                path=path,
-                caption=caption,
-                fig_type=fig_type,
-                page=page,
-                meta=item,
-            )
+        figure = FigureAsset(
+            path=path,
+            caption=caption,
+            fig_type=fig_type,
+            # PDFFigures2 uses zero-based pages. TEI and PDF anchors are one-based.
+            page=page + 1 if isinstance(page, int) else page,
+            meta=item,
         )
+        _repair_figure_crop(pdf_path, figure, output_dir)
+        figures.append(figure)
     return figures
 
 
@@ -1165,17 +1748,25 @@ def _table_text_rows(text: str, *, caption: str = "") -> list[str]:
     return [row for row in rows if row][:80] or [clean_text or clean_caption]
 
 
-def _table_from_image(image_path: Path) -> pd.DataFrame | None:
-    image = Image.open(image_path).convert("RGB")
-    rows, cols = _tatr_rows_cols(image)
-    words = _doctr_words(image_path)
+def _table_from_image(image_path: Path, *, review: bool = True) -> pd.DataFrame | None:
+    ocr = recognize_image(image_path, layout="table", review=review)
+    if not ocr.lines:
+        return None
+    with Image.open(image_path) as image:
+        rows, cols = _tatr_rows_cols(image.convert("RGB"))
+    frame = _table_grid(ocr.words, rows, cols) if rows and cols and ocr.words else None
+    if frame is None:
+        frame = pd.DataFrame({"table": ocr.lines})
+    frame.attrs["ocr_source"] = ocr.source
+    frame.attrs["ocr_review"] = ocr.review
+    return frame
 
-    if not rows or not cols:
-        lines = _doctr_lines(image_path)
-        if not lines:
-            return None
-        return pd.DataFrame({"table": lines})
 
+def _table_grid(
+    words: list[dict[str, Any]],
+    rows: list[tuple[float, float, float, float]],
+    cols: list[tuple[float, float, float, float]],
+) -> pd.DataFrame | None:
     rows.sort(key=lambda box: box[1])
     cols.sort(key=lambda box: box[0])
 
@@ -1191,6 +1782,18 @@ def _table_from_image(image_path: Path) -> pd.DataFrame | None:
             row_cells.append(" ".join(cell_words).strip())
         grid.append(row_cells)
 
+    if not any(any(row) for row in grid):
+        return None
+    # The structure detector sometimes returns only the body rows. Recover
+    # an adjacent, fully labeled header without promoting a data row.
+    top = rows[0][1]
+    header_top = max(0, top - (rows[0][3] - top) * 1.5)
+    headings = [
+        " ".join(_words_in_box(words, (left, header_top, right, top)))
+        for left, _, right, _ in cols
+    ]
+    if len(set(headings)) == len(cols) and all(re.search(r"[A-Za-z]", name) for name in headings):
+        return pd.DataFrame(grid, columns=headings)
     return pd.DataFrame(grid)
 
 
@@ -1281,26 +1884,8 @@ def _torch_device():
     return torch.device("cpu")
 
 
-@lru_cache(maxsize=1)
-def _doctr_predictor():
-    from app.services.analysis.ocr import _doctr_predictor as shared_predictor
-
-    return shared_predictor()
-
-
-def _doctr_lines(image_path: Path) -> list[str]:
-    from app.services.analysis.ocr import ocr_image_lines
-
-    return ocr_image_lines(image_path)
-
-
-def _doctr_words(image_path: Path) -> list[dict[str, Any]]:
-    return ocr_image_words(image_path)
-
-
 def _ocr_text_doctr(image_path: Path) -> str:
-    if not settings.doctr_enabled:
-        return ""
+    """Compatibility entry point for scripts/validate_pipeline.py."""
     return ocr_image_text(image_path, max_chars=settings.doctr_max_chars)
 
 

@@ -12,10 +12,12 @@ DEFAULT_SMOKE_PROVIDER = "local"
 def _prepare_smoke_env(provider: str, env: dict[str, str] | None = None) -> dict[str, str]:
     prepared = dict(os.environ if env is None else env)
     prepared["PAPER_EVAL_ROOT"] = str(ROOT)
-    if provider != "env":
-        prepared["LLM_PROVIDER"] = provider
-    else:
-        prepared.setdefault("LLM_PROVIDER", DEFAULT_SMOKE_PROVIDER)
+    if provider != DEFAULT_SMOKE_PROVIDER:
+        raise ValueError(f"Unsupported smoke-test provider: {provider}")
+    prepared["LLM_PROVIDER"] = DEFAULT_SMOKE_PROVIDER
+    prepared["OPENAI_API_CALLS_ENABLED"] = "false"
+    prepared["PSYCHPAPER_OPENAI_API_KEY"] = ""
+    prepared["OPENAI_API_KEY"] = ""
     return prepared
 
 
@@ -23,9 +25,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--provider",
-        choices=["local", "openai", "env"],
+        choices=["local"],
         default=DEFAULT_SMOKE_PROVIDER,
-        help="LLM provider to smoke test. Defaults to local to avoid API spend.",
+        help="LLM provider to smoke test. PaperEval smoke tests are local-model-only.",
     )
     parser.add_argument("--image", help="Path to image for multimodal test")
     args = parser.parse_args()

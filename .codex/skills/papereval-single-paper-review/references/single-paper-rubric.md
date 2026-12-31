@@ -13,7 +13,7 @@ Use this rubric after reading `../SKILL.md`. It is for judging one PaperEval rep
 - Report JSON/API payloads or rendered report text supplied by the user.
 - Reference markdown or gold-standard JSON when the paper is already in the benchmark.
 
-Use `papereval-run-qa` helpers for artifact discovery and timing summaries. Do not run live provider calls unless the user explicitly asks and the environment is ready.
+Use `papereval-run-qa` helpers for artifact discovery and timing summaries. Use existing evidence first. For a hosted diagnostic check authorization and budget, then record provider, usage and any rejected sections.
 
 ## Quality Dimensions
 
@@ -26,7 +26,13 @@ Assess the report on these dimensions:
 - Table/figure handling: important table and figure evidence is captured without treating labels, captions, or visual marks as unsupported conclusions.
 - Supplement handling: supplement availability and use are explicit; missing supplements are not silently treated as negative evidence.
 - Synthesis quality: limitations, implications, and cross-section conclusions follow from extracted evidence.
-- Diagnostics: parser failures, fallback use, model errors, missing modalities, cost/call caps, and invalid-report flags are surfaced when they affect trust.
+- Diagnostics: parser failures, fallback use, local model errors, missing modalities, runtime/token/resource caps, and invalid-report flags are surfaced when they affect trust.
+
+## Verify the reader against the source
+
+- Match the title, full author order and venue or preprint identifier to the version analyzed. Leave unknown fields out. Distinguish a cited cohort, review or illustrative figure from a new result.
+- Check how the first use of technical terms is explained. Preserve units, comparison group, effect direction, uncertainty and null findings. Flag copied author voice, unfinished sentences, repeated headlines, keywords or OCR rows presented as findings.
+- For an omission, follow the original page through extracted text or image, selected evidence, synthesis input, acceptance checks and visible output. Name the first step where the evidence disappeared. Inspect rotated and continued tables against the source pages, even if all images loaded.
 
 ## Severity
 

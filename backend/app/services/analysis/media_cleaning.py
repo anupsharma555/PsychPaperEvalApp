@@ -19,7 +19,6 @@ CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 SOFT_HYPHEN_RE = re.compile(r"([A-Za-z])-\s+([a-z])")
 SPACED_PUNCT_RE = re.compile(r"\s+([,.;:)])")
 MISSING_SPACE_RE = re.compile(r"([a-z])([A-Z])")
-OCR_NUMERIC_SEPARATOR_RE = re.compile(r"(?<=\d)\s+[46]\s+(?=\d)")
 REPEATED_SPACE_RE = re.compile(r"\s+")
 
 
@@ -73,7 +72,6 @@ def _clean_media_text(value: Any, *, max_chars: int) -> str:
     text = CONTROL_CHAR_RE.sub(" ", text)
     text = text.replace("\u00ad", "")
     text = SOFT_HYPHEN_RE.sub(r"\1\2", text)
-    text = OCR_NUMERIC_SEPARATOR_RE.sub(" +/- ", text)
     text = MISSING_SPACE_RE.sub(r"\1 \2", text)
     text = SPACED_PUNCT_RE.sub(r"\1", text)
     text = REPEATED_SPACE_RE.sub(" ", text).strip()

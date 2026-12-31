@@ -411,6 +411,10 @@ def _start_app(args: argparse.Namespace, api_base: str, run_dir: Path) -> subpro
     if args.force_start:
         cmd.append("--force")
     env = os.environ.copy()
+    env["LLM_PROVIDER"] = "local"
+    env["OPENAI_API_CALLS_ENABLED"] = "false"
+    env["PSYCHPAPER_OPENAI_API_KEY"] = ""
+    env["OPENAI_API_KEY"] = ""
     if _effective_disable_local_text_cache(args):
         env["ANALYSIS_LOCAL_TEXT_CACHE_ENABLED"] = "false"
         env["ANALYSIS_LOCAL_TEXT_GLOBAL_CACHE_ENABLED"] = "false"
@@ -5579,7 +5583,7 @@ def main() -> int:
     parser.add_argument("--api-base", default="", help="Existing API base, usually http://127.0.0.1:8000/api.")
     parser.add_argument("--backend-port", type=int, default=8765)
     parser.add_argument("--frontend-port", type=int, default=5184, help="Legacy Vite dev UI port; normal web surface uses the backend-served /web/ route.")
-    parser.add_argument("--llm-provider", choices=["local", "openai", "env"], default="local")
+    parser.add_argument("--llm-provider", choices=["local"], default="local")
     parser.add_argument("--tier", default=None, choices=["smoke", "release", "deep", "all"], help="Case tier. Defaults to smoke for suite mode and all for single mode.")
     parser.add_argument("--case", action="append", dest="case_ids", help="Benchmark case id. Can be passed multiple times.")
     parser.add_argument("--include-unscored", action="store_true", help="Include diagnostic-coverage cases with draft gold standards.")

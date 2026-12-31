@@ -1,4 +1,4 @@
 interface:
   display_name: "PaperEval UI QA"
-  short_description: "Review PaperEval desktop/web UI behavior, layout, accessibility, and error states."
-  default_prompt: "Run PaperEval UI QA with static checks and, if the app is open, Computer Use or browser inspection for core workflow UX."
+  short_description: "Review PaperEval UI behavior and accessibility"
+  default_prompt: "Use $papereval-ui-qa for static checks and, when available, visible inspection of the core workflow."

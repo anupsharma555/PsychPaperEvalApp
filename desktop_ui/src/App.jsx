@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   API_BASE,
@@ -237,9 +238,21 @@ function jobStatusLabel(status) {
   const normalized = normalizeJobStatus(status);
   if (normalized === "queued") return "Queued";
   if (normalized === "running") return "Running";
-  if (normalized === "completed") return "Completed";
+  if (normalized === "completed") return "Processed";
   if (normalized === "failed") return "Failed";
   return "Unknown";
+}
+
+function JobStatusPill({ job, reportStatus }) {
+  const processed = job.status === "completed";
+  const failed = processed && reportStatus === "failed";
+  const ready = processed && reportStatus === "ready";
+  const state = failed ? "failed" : processed && !ready ? "processed" : jobStatusClass(job.status);
+  return (
+    <span className={`job-status-pill ${state}`}>
+      {failed ? "Report failed" : ready ? "Ready" : jobStatusLabel(job.status)}
+    </span>
+  );
 }
 
 function formatJobProgress(job) {
@@ -587,10 +600,11 @@ function dedupeMediaItems(items) {
   const seen = new Set();
   for (const item of asArray(items)) {
     if (!item || typeof item !== "object") continue;
-    const hrefKey = mediaAssetHref(item);
-    const textKey = `${String(item.anchor || "").trim()}|${String(item.caption || "").trim()}`;
-    const key = String(hrefKey || textKey || item.chunk_id || "").trim().toLowerCase();
-    if (!key || seen.has(key)) continue;
+    // Multiple tables may share a source PDF. Only collapse identical display data.
+    const key = JSON.stringify([
+      mediaAssetHref(item), item.image_url, item.anchor, item.page, item.caption, item.legend, item.table_preview,
+    ]);
+    if (seen.has(key)) continue;
     seen.add(key);
     out.push(item);
   }
@@ -602,7 +616,7 @@ function stripMethodsLabel(value) {
 }
 
 const CONFIDENCE_MARKER_RE =
-  /\s*(?:\((?:model\s+)?confidence[:\s]*\d{1,3}(?:\.\d+)?%?\)|(?:model\s+)?confidence[:\s]+\d{1,3}(?:\.\d+)?%|\(\d{1,3}(?:\.\d+)?%\))\s*/gi;
+  /\s*(?:\((?:model\s+)?confidence[:\s]*\d{1,3}(?:\.\d+)?%?\)|(?:model\s+)?confidence[:\s]+\d{1,3}(?:\.\d+)?%)\s*/gi;
 const CANONICAL_STATEMENT_TOKEN_RE = /[a-z0-9]+(?:\.[0-9]+)?/g;
 
 function stripConfidenceTag(value) {
@@ -612,7 +626,7 @@ function stripConfidenceTag(value) {
     .trim();
 }
 
-function sectionSourceQuality(fallbackUsed, fallbackReason) {
+function sectionSourceQuality(fallbackUsed, fallbackReason, evidenceLabels) {
   const used = Boolean(fallbackUsed);
   if (used) {
     return {
@@ -622,6 +636,13 @@ function sectionSourceQuality(fallbackUsed, fallbackReason) {
         fallbackReason ||
           "Section points were supplemented from high-confidence evidence because explicit section anchors were sparse."
       ).trim(),
+    };
+  }
+  if (!evidenceLabels.length) {
+    return {
+      className: "unverified",
+      label: "No section references",
+      title: "This section does not include source references.",
     };
   }
   return {
@@ -965,20 +986,51 @@ function summarizeAuthorsForDisplay(value) {
   for (const name of rawNames) {
     const canonical = name.replace(/\s+/g, " ").trim().toLowerCase();
     if (!canonical) continue;
-    if (seen.has(canonical)) {
-      if (names.length >= 4) break;
-      continue;
-    }
+    if (seen.has(canonical)) continue;
     seen.add(canonical);
     names.push(name);
     if (names.length >= 24) break;
   }
   return {
-    preview: names.join("; "),
+    names,
+    preview: names.join(", "),
     shownCount: names.length,
     rawCount: rawNames.length,
     hadTruncation: names.length < rawNames.length,
   };
+}
+
+function PaperHeading({ meta, paper, authors }) {
+  const title = String(meta?.title || paper?.title || "").trim();
+  const arxiv = /^https?:\/\/(?:www\.)?arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?(?:[?#].*)?$/i.exec(paper?.source_url || "");
+  const identifier = meta?.arxiv_id || arxiv?.[1];
+  const server = meta?.preprint_server || (identifier ? "arXiv" : "");
+  const venue = server ? server + " preprint" : meta?.journal;
+  const doi = meta?.doi || paper?.doi;
+  const publication = [venue, meta?.date || meta?.year, identifier || (doi && "DOI " + doi)].filter(Boolean);
+  if (!title && !authors.preview && !publication.length) return null;
+  const more = authors.names.length > 8;
+  const truncated = Number(meta?.authors_extracted_count) > authors.shownCount;
+  return (
+    <header className="paper-heading" aria-label="Paper citation">
+      {title && <h4>{title}</h4>}
+      {authors.preview && (more ? (
+        <details>
+          <summary><span className="author-preview">{authors.names.slice(0, 3).join(", ")} et al. · Show </span>
+            <span className="author-expanded">Hide </span>{authors.shownCount} authors</summary>
+          <p>{authors.preview}{truncated && " et al."}</p>
+        </details>
+      ) : <p>{authors.preview}{truncated && " et al."}</p>)}
+      {publication.length > 0 && <p className="paper-publication">{publication.join(" · ")}</p>}
+    </header>
+  );
+}
+
+function mediaPageLabel(item) {
+  const pages = asArray(item.pages);
+  if (pages.length < 2) return item.page ? "Page " + item.page : "";
+  const contiguous = pages.every((page, i) => page === pages[0] + i);
+  return "Pages " + (contiguous ? pages[0] + "–" + pages[pages.length - 1] : pages.join(", "));
 }
 
 function discrepancyReasonText(reasonCode) {
@@ -1095,22 +1147,12 @@ function splitExecutiveClauses(value, maxItems = 3) {
   return keepUniqueByNearDuplicate(clauses, maxItems);
 }
 
-function compactExecutiveSummary(value, maxChars = 520) {
-  const clauses = splitExecutiveClauses(value, 4);
-  const source = clauses.length > 0 ? clauses.join("; ") : cleanExecutiveText(value);
-  if (source.length <= maxChars) return source;
-  const clipped = source.slice(0, maxChars).replace(/\s+\S*$/, "").trim();
-  return `${clipped}...`;
-}
-
-function sanitizeExecutiveSectionSummary(section, value) {
-  const key = normalizeExecutiveSectionKey(section);
-  const maxItems = key === "methods" ? 4 : 4;
-  let clauses = splitExecutiveClauses(value, maxItems);
-  if (key === "methods") {
-    clauses = clauses.filter(isStrictMethodDisplayLine);
-  }
-  return compactExecutiveSummary(clauses.length > 0 ? clauses.join("; ") : value);
+// Preserve complete sentences. Methods and results can contain several
+// linked clauses, including the denominator after exclusions.
+function executiveProse(value) {
+  const text = stripConfidenceTag(value).replace(/\s+([,.;:])/g, "$1").trim();
+  if (!text || /^(n\/a|not available|not extracted)\.?$/i.test(text)) return "";
+  return /[.!?]$/.test(text) ? text : text + ".";
 }
 
 function parseSectionedExecutiveSummary(value) {
@@ -1129,7 +1171,7 @@ function parseSectionedExecutiveSummary(value) {
     if (!key) continue;
     const start = Number(match.index || 0) + match[0].length;
     const end = next ? Number(next.index || text.length) : text.length;
-    const summary = sanitizeExecutiveSectionSummary(key, text.slice(start, end));
+    const summary = executiveProse(text.slice(start, end));
     if (!summary) continue;
     rows.push({
       section: key,
@@ -1150,7 +1192,7 @@ function executiveSectionsFromSummary(summaryJson, fallbackSummary) {
     .filter((item) => item && typeof item === "object")
     .map((item) => {
       const key = normalizeExecutiveSectionKey(item.section);
-      const summary = sanitizeExecutiveSectionSummary(key, item.summary || "");
+      const summary = executiveProse(item.summary || "");
       const bullets = asArray(item.bullets)
         .map((bullet) => {
           if (bullet && typeof bullet === "object") {
@@ -1167,6 +1209,10 @@ function executiveSectionsFromSummary(summaryJson, fallbackSummary) {
         label: EXECUTIVE_SECTION_LABELS[key] || humanizeKey(item.section || "Section"),
         summary: summary || bullets.map((bullet) => bullet.text).join("; "),
         bullets,
+        terms: asArray(item.key_terms).filter((entry) => entry?.term && entry?.explanation),
+        sampleDetails: asArray(item.sample_details).filter((entry) => entry?.anchor && entry?.group && entry?.count),
+        fromSource: Array.isArray(executiveReport.synthesized_sections)
+          && !executiveReport.synthesized_sections.includes(key) && Boolean(summary),
         studyPurpose: cleanExecutiveText(item.study_purpose || ""),
         studyHypothesis: cleanExecutiveText(item.study_hypothesis || ""),
         centralFinding: cleanExecutiveText(item.central_finding || ""),
@@ -1186,9 +1232,48 @@ function executiveSectionsFromSummary(summaryJson, fallbackSummary) {
   return parseSectionedExecutiveSummary(fallbackSummary);
 }
 
+function distinctOverviewRows(rows, summary = "") {
+  // Exact comparisons retain differences in numbers, signs, and units.
+  const seen = new Set([cleanExecutiveText(summary)]);
+  return rows.filter((row) => {
+    const text = cleanExecutiveText(row.text);
+    if (!text || seen.has(text) || /^no (?:explicit study (?:purpose|hypothesis)|central finding) was extracted$/i.test(text)) return false;
+    seen.add(text);
+    return true;
+  });
+}
+
+function missingSampleDetails(card) {
+  // Keep the anchored evidence in context if the paragraph omits a cohort.
+  // Never infer a total from subgroups or add overlapping cohorts together.
+  const normalize = (text) => text.replace(/(\d),(?=\d{3}\b)/g, "$1");
+  const counts = new Set(Array.from(
+    normalize(card.summary || "").matchAll(/(?:^|[^\w.])(\d+)\b(?!%|\.\d)/g), (match) => match[1]
+  ));
+  for (const item of asArray(card.sampleDetails)) counts.add(normalize(String(item.count)));
+  const details = [];
+  for (const bullet of asArray(card.bullets)) {
+    if (!bullet.anchors?.length || !bullet.text) continue;
+    const samples = Array.from(
+      normalize(bullet.text).matchAll(/(?:^|[^\w.])(\d+)\s+(?:participants|subjects|patients|adults|individuals)\b/gi),
+      (match) => match[1]
+    );
+    if (!samples.some((count) => !counts.has(count))) continue;
+    details.push(bullet.text);
+    samples.forEach((count) => counts.add(count));
+  }
+  return details;
+}
+
 function ExecutiveSectionSummary({ card }) {
   if (!card) return null;
   const focusRows = [];
+  if (card.section === "methods") {
+    for (const item of asArray(card.sampleDetails)) {
+      focusRows.push({ label: item.group, text: String(item.count) });
+    }
+    for (const text of missingSampleDetails(card)) focusRows.push({ label: "Sample detail", text });
+  }
   if (card.section === "introduction") {
     if (card.studyPurpose) focusRows.push({ label: "Purpose", text: card.studyPurpose, muted: false });
     if (card.studyHypothesis) focusRows.push({ label: "Hypothesis", text: card.studyHypothesis, muted: Boolean(card.studyHypothesisMuted) });
@@ -1196,14 +1281,22 @@ function ExecutiveSectionSummary({ card }) {
   if (card.section === "results" && card.centralFinding) {
     focusRows.push({ label: "Central finding", text: card.centralFinding, muted: false });
   }
+  const visibleFocusRows = distinctOverviewRows(focusRows, card.summary);
   return (
     <article className="executive-section">
-      <h4>{card.label}</h4>
+      <h4>{card.label}{card.fromSource && <span className="source-note">Evidence excerpt</span>}</h4>
       {card.summary && <p>{card.summary}</p>}
-      {focusRows.length > 0 && (
+      {asArray(card.terms).length > 0 && (
+        <dl className="reading-notes">
+          {card.terms.map(({ term, explanation }) => (
+            <div key={term}><dt>{term}</dt>{" "}<dd>{explanation}</dd></div>
+          ))}
+        </dl>
+      )}
+      {visibleFocusRows.length > 0 && (
         <dl className="executive-section-focus">
-          {focusRows.map((row) => (
-            <div key={`${card.section}-${row.label}`} className={row.muted ? "muted" : ""}>
+          {visibleFocusRows.map((row) => (
+            <div key={row.text} className={row.muted ? "muted" : ""}>
               <dt>{row.label}</dt>
               <dd>{row.text}</dd>
             </div>
@@ -1214,77 +1307,16 @@ function ExecutiveSectionSummary({ card }) {
   );
 }
 
-function firstUsefulLine(lines, matcher = null) {
-  for (const line of asArray(lines)) {
-    const cleaned = cleanSectionLine(line);
-    if (!cleaned) continue;
-    if (matcher && !matcher(cleaned)) continue;
-    return cleaned;
-  }
-  return "";
-}
-
-function buildExecutiveBriefRows({ structuredSummary, executiveSectionCards, keyFindingLines }) {
-  const explicitPurpose = firstUsefulLine([
-    structuredSummary?.study_purpose,
-    structuredSummary?.purpose,
-    structuredSummary?.objective,
-    structuredSummary?.research_question,
-    structuredSummary?.aim,
+// Preserve explicitly supplied fields from legacy reports. A general finding
+// can describe prior work, so it must never supply a study's primary result.
+function buildExecutiveBriefRows(report) {
+  const first = (...values) => values.map((value) => cleanSectionLine(value)).find(Boolean);
+  return distinctOverviewRows([
+    { label: "Study Purpose", text: first(report?.study_purpose, report?.purpose, report?.objective,
+      report?.research_question, report?.aim) },
+    { label: "Study Hypothesis", text: first(report?.study_hypothesis, report?.hypothesis, report?.central_hypothesis) },
+    { label: "Central Finding", text: first(report?.central_finding, report?.main_finding, report?.primary_finding) },
   ]);
-  const explicitHypothesis = firstUsefulLine([
-    structuredSummary?.study_hypothesis,
-    structuredSummary?.hypothesis,
-    structuredSummary?.central_hypothesis,
-  ]);
-  const explicitCentralFinding = firstUsefulLine([
-    structuredSummary?.central_finding,
-    structuredSummary?.main_finding,
-    structuredSummary?.primary_finding,
-  ]);
-  const introductionCard = executiveSectionCards.find((item) => item.section === "introduction");
-  const resultsCard = executiveSectionCards.find((item) => item.section === "results");
-  const purposeFallback = firstUsefulLine(
-    [
-      ...(introductionCard?.bullets || []).map((item) => item.text),
-      introductionCard?.summary,
-      ...(resultsCard?.bullets || []).map((item) => item.text),
-    ],
-    (line) => /\b(aim|objective|purpose|investigat|examined|presents findings|study|data brief)\b/i.test(line)
-  );
-  const hypothesisFallback = firstUsefulLine(
-    [
-      ...(introductionCard?.bullets || []).map((item) => item.text),
-      introductionCard?.summary,
-      ...keyFindingLines,
-    ],
-    (line) => /\b(hypothes|expected|predicted|tested whether|we test|we examined whether)\b/i.test(line)
-  );
-  const centralFindingFallback = firstUsefulLine(
-    [
-      ...keyFindingLines,
-      ...(resultsCard?.bullets || []).map((item) => item.text),
-      resultsCard?.summary,
-    ],
-    (line) => /%|\b(increased|decreased|higher|lower|associated|found|showed|significant)\b/i.test(line)
-  );
-  return [
-    {
-      label: "Study Purpose",
-      text: explicitPurpose || purposeFallback || "No explicit study purpose was extracted.",
-      muted: !(explicitPurpose || purposeFallback),
-    },
-    {
-      label: "Study Hypothesis",
-      text: explicitHypothesis || hypothesisFallback || "No explicit study hypothesis was extracted.",
-      muted: !(explicitHypothesis || hypothesisFallback),
-    },
-    {
-      label: "Central Finding",
-      text: explicitCentralFinding || centralFindingFallback || "No central finding was extracted.",
-      muted: !(explicitCentralFinding || centralFindingFallback),
-    },
-  ];
 }
 
 function executiveBriefRowMap(rows) {
@@ -1485,6 +1517,12 @@ function firstNumber(value) {
 }
 
 function mediaOrderKey(item, kind = "figure") {
+  const roman = kind === "table" && String(item?.caption || "").match(/^\s*Table\s+([IVX]+)\b/i);
+  if (roman && /^(?:X{0,3})(?:IX|IV|V?I{0,3})$/i.test(roman[1])) {
+    const values = [...roman[1].toUpperCase()].map(ch => ({ I: 1, V: 5, X: 10 })[ch]);
+    const ordinal = values.reduce((sum, v, i) => sum + (v < values[i + 1] ? -v : v), 0);
+    return [0, ordinal, "", 0, roman[1]];
+  }
   const candidates = [
     String(item?.[kind === "table" ? "table_id" : "figure_id"] || "").trim(),
     String(item?.anchor || "").trim(),
@@ -1710,40 +1748,40 @@ function clampViewerZoom(value) {
   return Math.max(0.25, Math.min(4, numeric));
 }
 
-function failureNextStep(job, provider = "") {
-  const message = String(job?.message || "").toLowerCase();
-  if (message.includes("openai") || message.includes("usage guardrail") || message.includes("budget")) {
-    if (String(provider || "").trim().toLowerCase() !== "openai") {
-      return "Review local model and GPU diagnostics, then rerun analysis; this was not a source-fetch problem.";
-    }
-    return "Review the OpenAI budget/token settings or rerun after the current backend fixes; this was not a source-fetch problem.";
+function failureNextStep(message, provider = "") {
+  const reason = String(message || "").toLowerCase();
+  if (/grobid/.test(reason)) {
+    return "Check that GROBID and Docker are ready, then submit a new run.";
   }
-  if (message.includes("grobid")) {
-    return "Check that GROBID/Docker is ready, then submit a new run.";
+  if (/publisher blocked|could not resolve a pdf|access-restricted|downloadable pdf/.test(reason)) {
+    return "Choose From Upload and select the main PDF.";
   }
-  if (
-    message.includes("publisher blocked")
-    || message.includes("could not resolve a pdf")
-    || message.includes("rate-limited")
-    || job?.source_kind === "url"
-  ) {
-    return "If this DOI/URL is publisher-blocked, switch to From Upload and choose the main PDF.";
-  }
-  return "Review the failure reason, then submit a new run.";
-}
-
-function rerunGuidance(provider, reportFailed) {
-  if (!reportFailed) {
-    return "Legacy report detected. Re-run analysis to enable deterministic section-fidelity compact outputs.";
-  }
-  const normalized = String(provider || "").trim().toLowerCase();
-  if (normalized === "openai") {
-    return "Fix the configured OpenAI key/model access and rerun analysis.";
-  }
-  if (normalized === "local") {
+  if (/local model|local text.analysis|local gpu|llama[._-]?cpp|gguf|metal device/.test(reason)) {
     return "Review local model and GPU diagnostics, then rerun analysis.";
   }
-  return "Review model diagnostics, then rerun analysis.";
+  if (provider === "openai" || reason.includes("openai")) {
+    if (/usage guardrail|spending limit|budget|quota/.test(reason)) {
+      return "Check the OpenAI usage limits before rerunning analysis.";
+    }
+    if (/rejected the project key|invalid api key|api_key|http 401|missing project key/.test(reason)) {
+      return "Check the OpenAI project key and its expiry before rerunning analysis.";
+    }
+  }
+  return "Review the failure reason and run diagnostics before rerunning analysis.";
+}
+
+function rerunGuidance(summary, provider) {
+  if (summary?.report_status !== "failed") {
+    return "This older report lacks section-level evidence. Rerun analysis to update it.";
+  }
+  return failureNextStep(summary.executive_summary, provider);
+}
+
+async function fetchJobRow(jobId) {
+  const job = await fetchJob(jobId);
+  const id = Number(job?.job_id || job?.id);
+  if (id !== jobId) throw new Error("The returned job did not match the requested job.");
+  return { ...job, job_id: id, source_kind: job.source_kind || job.source_type || "unknown" };
 }
 
 export default function App() {
@@ -1751,7 +1789,7 @@ export default function App() {
   const reportDeepLinkLoadedRef = useRef(false);
   const [workflowStep, setWorkflowStep] = useState("select_source");
   const [nextStepText, setNextStepText] = useState(
-    "Step 1: choose a main PDF (or enter URL/DOI), then click Validate."
+    "Choose a main PDF or enter a URL or DOI."
   );
 
   const [sourceMode, setSourceMode] = useState("upload");
@@ -1762,28 +1800,34 @@ export default function App() {
 
   const [validation, setValidation] = useState({
     valid: null,
-    message: "Select source input, then click Validate Input.",
+    message: "Choose a source to validate.",
   });
 
   const [statusPayload, setStatusPayload] = useState(null);
   const [backendReady, setBackendReady] = useState(false);
   const [connectionState, setConnectionState] = useState("starting");
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
 
   const [jobs, setJobs] = useState([]);
   const [selectedJobId, setSelectedJobId] = useState(null);
+  const [missingJobId, setMissingJobId] = useState(null);
   const selectedJob = useMemo(
     () => jobs.find((item) => item.job_id === selectedJobId) || null,
     [jobs, selectedJobId]
   );
-  const latestCompletedJob = useMemo(
-    () => jobs.find((item) => item.status === "completed") || null,
-    [jobs]
-  );
 
-  const [reportSummary, setReportSummary] = useState(null);
-  const [reportPayload, setReportPayload] = useState(null);
-  const [documentMedia, setDocumentMedia] = useState({ figures: [], tables: [] });
-  const [mediaError, setMediaError] = useState("");
+  const [loadedReport, setLoadedReport] = useState(null);
+  const currentReport = selectedJob?.status === "completed"
+    && loadedReport?.jobId === selectedJob.job_id
+    && loadedReport?.documentId === selectedJob.document_id ? loadedReport : null;
+  const reportSummary = currentReport?.summary;
+  const reportPayload = reportSummary?.report_status === "ready" ? currentReport.full : null;
+  const documentMedia = reportPayload ? currentReport.media : null;
+  const mediaError = reportPayload ? currentReport.mediaError : "";
+  const savedDiagnostics = currentReport?.full?.analysis_diagnostics
+    || currentReport?.full?.summary_json?.analysis_diagnostics;
+  const reportDiagnostics = savedDiagnostics?.diagnostics || savedDiagnostics;
+  const reportProvider = reportDiagnostics?.provider;
   const [detailViewOpen, setDetailViewOpen] = useState(false);
   const [detailViewExpanded, setDetailViewExpanded] = useState(false);
   const [detailTextZoom, setDetailTextZoom] = useState(1);
@@ -1793,17 +1837,21 @@ export default function App() {
 
   const [submitBusy, setSubmitBusy] = useState(false);
   const [loadBusy, setLoadBusy] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [saveBusy, setSaveBusy] = useState(false);
   const [reportSaved, setReportSaved] = useState(false);
   const [runtimeInfo, setRuntimeInfo] = useState(null);
   const [lastError, setLastError] = useState("");
 
-  const [eventBar, setEventBar] = useState({ level: "info", text: "Starting desktop bootstrap...", ts: nowLabel() });
+  const [eventBar, setEventBar] = useState({ level: "info", text: "Connecting to PaperEval…", ts: nowLabel() });
   const [eventHistory, setEventHistory] = useState([]);
 
   const lastRuntimeSinceRef = useRef(null);
   const eventDedupeRef = useRef(new Map());
   const selectedJobIdRef = useRef(null);
+  const reportRequestRef = useRef(0);
+  const reportAttemptRef = useRef(null);
+  const jobRefreshRef = useRef(0);
   const deepLinkWaitingNotifiedRef = useRef(false);
   const jobStatusCacheRef = useRef(new Map());
   const mainFileInputRef = useRef(null);
@@ -1831,10 +1879,10 @@ export default function App() {
     ? `${runtimeVersionLabel} (${runtimeBuiltAtLabel})`
     : `${runtimeVersionLabel} (${shortToken(runtimeCommit, 10)}${runtimeDirty ? "*" : ""})`;
   const runtimeMarkerLine = [
-    "Runtime:",
+    "Runtime",
     runtimeLineVersion,
     "|",
-    `started ${runtimeStartedLabel}`,
+    runtimeInfo?.startup_state === "backend_attached" ? "connected to existing server" : runtimeInfo ? `started ${runtimeStartedLabel}` : "Web",
   ].join(" ");
   const runtimeMarkerTitle = [
     `Build marker: ${String(runtimeBuild.build_marker || "unknown")}`,
@@ -1845,8 +1893,9 @@ export default function App() {
     `Backend started: ${runtimeStartedLabel}`,
   ].join(" | ");
 
-  const canSubmit = backendReady && validation.valid && !submitBusy;
-  const canLoadReport = !!latestCompletedJob && !loadBusy && backendReady;
+  const isHosted = statusPayload?.provider === "openai";
+  const canSubmit = backendReady && validation.valid && !submitBusy && (!isHosted || statusPayload.provider_ready);
+  const canLoadReport = selectedJob?.status === "completed" && !loadBusy && !saveBusy && backendReady;
   const isPaused = Boolean(processing.paused);
   const validationClass =
     validation.valid === true ? "ok" : validation.valid === false ? "bad" : "neutral";
@@ -1865,11 +1914,7 @@ export default function App() {
     ? `${executiveSectionCards.length} section${executiveSectionCards.length === 1 ? "" : "s"} summarized from extracted evidence.`
     : "";
   const keyFindingLines = orderLinesForFlow(listLines(structuredSummary?.key_findings), 20);
-  const executiveBriefRows = buildExecutiveBriefRows({
-    structuredSummary,
-    executiveSectionCards,
-    keyFindingLines,
-  });
+  const executiveBriefRows = buildExecutiveBriefRows(structuredSummary);
   const displayExecutiveSectionCards = addFocusRowsToExecutiveCards(executiveSectionCards, executiveBriefRows);
   const methodsCardLines = orderLinesForFlow(
     keepUniqueByNearDuplicate(listLines(reportSummary?.methods_card).map((line) => cleanSectionLine(line)), 16),
@@ -1881,8 +1926,9 @@ export default function App() {
   );
   const scientificDetailLines = orderLinesForFlow(
     keepUniqueByNearDuplicate(
-      listLines(reportSummary?.scientific_card)
-        .concat(asArray(structuredSummary?.scientific_details).map((item) => toDisplayLine(item)))
+      (Array.isArray(reportSummary?.scientific_card)
+        ? listLines(reportSummary.scientific_card)
+        : asArray(structuredSummary?.scientific_details).map((item) => toDisplayLine(item)))
         .map((line) => String(line || "").trim())
         .filter(Boolean),
       28
@@ -1901,7 +1947,7 @@ export default function App() {
     : {};
   const reportValidity =
     asObject(reportSummary?.report_validity) ||
-    asObject(reportPayload?.analysis_diagnostics?.diagnostics?.run_validity) ||
+    asObject(reportDiagnostics?.run_validity) ||
     null;
   const reportValidityReasons = asArray(reportValidity?.reasons)
     .map((item) => String(item || "").trim())
@@ -1911,31 +1957,15 @@ export default function App() {
     .map((item) => String(item || "").trim())
     .filter(Boolean)
     .slice(0, 4);
-  const reportModelUsage =
-    reportPayload?.analysis_diagnostics?.diagnostics?.model_usage &&
-    typeof reportPayload.analysis_diagnostics.diagnostics.model_usage === "object"
-      ? reportPayload.analysis_diagnostics.diagnostics.model_usage
-      : null;
-  const reportOpenAiUsage =
-    reportPayload?.analysis_diagnostics?.diagnostics?.openai_usage &&
-    typeof reportPayload.analysis_diagnostics.diagnostics.openai_usage === "object"
-      ? reportPayload.analysis_diagnostics.diagnostics.openai_usage
-      : null;
-  const reportMultimodalQuality =
-    reportPayload?.analysis_diagnostics?.diagnostics?.multimodal_quality &&
-    typeof reportPayload.analysis_diagnostics.diagnostics.multimodal_quality === "object"
-      ? reportPayload.analysis_diagnostics.diagnostics.multimodal_quality
-      : null;
+  const reportModelUsage = asObject(reportDiagnostics?.model_usage);
+  const reportOpenAiUsage = asObject(reportDiagnostics?.openai_usage);
+  const reportMultimodalQuality = asObject(reportDiagnostics?.multimodal_quality);
   const reportMultimodalTotals = asObject(reportMultimodalQuality?.totals) || {};
   const reportMultimodalFlags = asArray(reportMultimodalQuality?.quality_flags)
     .map((flag) => String(flag || "").trim())
     .filter(Boolean);
   const reportMultimodalByModality = asObject(reportMultimodalQuality?.by_modality) || {};
-  const reportPromptBudget =
-    reportPayload?.analysis_diagnostics?.diagnostics?.prompt_budget_diagnostics &&
-    typeof reportPayload.analysis_diagnostics.diagnostics.prompt_budget_diagnostics === "object"
-      ? reportPayload.analysis_diagnostics.diagnostics.prompt_budget_diagnostics
-      : null;
+  const reportPromptBudget = asObject(reportDiagnostics?.prompt_budget_diagnostics);
   const reportPromptBudgetTotals = asObject(reportPromptBudget?.totals) || {};
   const reportPromptBudgetFlags = asArray(reportPromptBudget?.quality_flags)
     .map((flag) => String(flag || "").trim())
@@ -1944,8 +1974,8 @@ export default function App() {
   const reportLatencyProfile =
     asObject(reportSummary?.latency_profile) ||
     asObject(reportPayload?.latency_profile) ||
-    asObject(reportPayload?.analysis_diagnostics?.latency_profile) ||
-    asObject(reportPayload?.analysis_diagnostics?.diagnostics?.latency_profile) ||
+    asObject(savedDiagnostics?.latency_profile) ||
+    asObject(reportDiagnostics?.latency_profile) ||
     null;
   const reportLatencyBottlenecks = asArray(reportLatencyProfile?.top_bottlenecks)
     .map((item) => asObject(item))
@@ -1958,12 +1988,12 @@ export default function App() {
   const reportLatencyPromptTotals = asObject(reportLatencyProfile?.prompt_totals) || {};
   const reportSynthesisEvidencePlan =
     asObject(structuredSummary?.section_diagnostics?.synthesis_evidence_plan) ||
-    asObject(reportPayload?.analysis_diagnostics?.diagnostics?.section_diagnostics?.synthesis_evidence_plan) ||
+    asObject(reportDiagnostics?.section_diagnostics?.synthesis_evidence_plan) ||
     null;
   const reportEvidencePacketCoverage =
     asObject(structuredSummary?.evidence_packet_coverage) ||
     asObject(structuredSummary?.section_diagnostics?.evidence_packet_coverage) ||
-    asObject(reportPayload?.analysis_diagnostics?.diagnostics?.section_diagnostics?.evidence_packet_coverage) ||
+    asObject(reportDiagnostics?.section_diagnostics?.evidence_packet_coverage) ||
     null;
   const evidenceCoverageBySection = countEntries(reportEvidencePacketCoverage?.by_section, 5);
   const evidenceCoverageByModality = countEntries(reportEvidencePacketCoverage?.by_modality, 4);
@@ -2057,6 +2087,9 @@ export default function App() {
     ? Object.entries(paperMeta).filter(([, value]) => value !== null && value !== undefined && String(value) !== "")
     : [];
   const authorSummary = summarizeAuthorsForDisplay(paperMeta?.authors);
+  const paperHeading = reportPayload && (
+    <PaperHeading key={currentReport.jobId} meta={paperMeta} paper={reportPayload.document} authors={authorSummary} />
+  );
   const apiRoot = useMemo(() => API_BASE.replace(/\/api\/?$/, ""), []);
   const toApiMediaUrl = (path) => {
     if (!path) return "";
@@ -2395,11 +2428,11 @@ export default function App() {
   const resultsFallbackReason = hasBackendSections ? String(backendResults?.fallback_reason || "").trim() : "";
   const conclusionFallbackReason = hasBackendSections ? String(backendConclusion?.fallback_reason || "").trim() : "";
   const discussionFallbackReason = hasBackendSections ? String(backendDiscussion?.fallback_reason || "").trim() : "";
-  const introductionSourceQuality = sectionSourceQuality(introductionFallbackUsed, introductionFallbackReason);
-  const methodsSourceQuality = sectionSourceQuality(methodsFallbackUsed, methodsFallbackReason);
-  const resultsSourceQuality = sectionSourceQuality(resultsFallbackUsed, resultsFallbackReason);
-  const conclusionSourceQuality = sectionSourceQuality(conclusionFallbackUsed, conclusionFallbackReason);
-  const discussionSourceQuality = sectionSourceQuality(discussionFallbackUsed, discussionFallbackReason);
+  const introductionSourceQuality = sectionSourceQuality(introductionFallbackUsed, introductionFallbackReason, introductionDisplayEvidenceLabels);
+  const methodsSourceQuality = sectionSourceQuality(methodsFallbackUsed, methodsFallbackReason, methodsDisplayEvidenceLabels);
+  const resultsSourceQuality = sectionSourceQuality(resultsFallbackUsed, resultsFallbackReason, resultsDisplayEvidenceLabels);
+  const conclusionSourceQuality = sectionSourceQuality(conclusionFallbackUsed, conclusionFallbackReason, conclusionDisplayEvidenceLabels);
+  const discussionSourceQuality = sectionSourceQuality(discussionFallbackUsed, discussionFallbackReason, discussionDisplayEvidenceLabels);
 
   const introductionDisplayEmptyMessage = hasBackendSections
     ? introductionFallbackReason || "No introduction evidence extracted."
@@ -2408,9 +2441,32 @@ export default function App() {
     ? conclusionFallbackReason || "No conclusion evidence extracted."
     : conclusionEmptyMessage;
 
-  useEffect(() => {
-    selectedJobIdRef.current = selectedJobId;
-  }, [selectedJobId]);
+  // A selection change invalidates in-flight loads and saves, even on A → B → A.
+  const selectJob = (jobId, { manual = false } = {}) => {
+    if (manual) reportDeepLinkLoadedRef.current = true;
+    if (selectedJobIdRef.current === jobId) return;
+    setMissingJobId(null);
+    selectedJobIdRef.current = jobId;
+    reportRequestRef.current += 1;
+    reportAttemptRef.current = null;
+    setSelectedJobId(jobId);
+    setLoadedReport(null);
+    setReportSaved(false);
+    setLoadBusy(false);
+    setLoadError("");
+    setSaveBusy(false);
+    setDetailViewOpen(false);
+    setAssetViewer(null);
+    setLastError("");
+  };
+
+  const showMissingJob = (jobId) => {
+    reportDeepLinkLoadedRef.current = true;
+    selectJob(null);
+    setMissingJobId(jobId);
+    setWorkflowStep("monitoring");
+    setNextStepText(`Job ${jobId} is unavailable. Select another job or submit the paper again.`);
+  };
 
   const markSourceDirty = () => {
     setValidation({ valid: null, message: "Input updated. Click Validate Input to continue." });
@@ -2511,12 +2567,14 @@ export default function App() {
     }
   };
 
-  const refreshStatusAndJobs = async () => {
+  const refreshStatusAndJobs = async (cancelled = () => false) => {
+    const refresh = ++jobRefreshRef.current;
     const [statusRes, jobsRes] = await Promise.all([
       fetchStatus(),
       fetchJobs({ sort: "updated_at:desc", limit: 250, offset: 0 }),
     ]);
 
+    if (cancelled() || refresh !== jobRefreshRef.current) return 1000;
     setStatusPayload(statusRes);
     setBackendReady(true);
     setConnectionState("ready");
@@ -2538,7 +2596,6 @@ export default function App() {
       if (failedNow) {
         const reason = item.message || "No error details were provided.";
         pushEvent(`Job #${item.job_id} failed: ${reason}`, "error", `job-failed-${item.job_id}-${item.updated_at || ""}`);
-        setLastError(reason);
       }
       cache.set(item.job_id, {
         status: item.status,
@@ -2546,13 +2603,24 @@ export default function App() {
         updated_at: item.updated_at || "",
       });
     }
-    setJobs(nextJobs);
     const selected = selectedJobIdRef.current;
-    if (!selected && nextJobs.length > 0) {
-      setSelectedJobId(nextJobs[0].job_id);
+    // A missing row on the recent page does not imply the job was removed.
+    if (selected && !nextJobIds.has(selected)) {
+      const stale = () => cancelled() || refresh !== jobRefreshRef.current || selectedJobIdRef.current !== selected;
+      try {
+        const row = await fetchJobRow(selected);
+        if (stale()) return 1000;
+        nextJobs.push(row);
+      } catch (err) {
+        if (stale()) return 1000;
+        if (err.statusCode !== 404) return 3000;
+        showMissingJob(selected);
+      }
     }
-    if (selected && !nextJobs.find((item) => item.job_id === selected)) {
-      setSelectedJobId(nextJobs[0]?.job_id || null);
+    setJobs(nextJobs);
+    const target = reportDeepLinkRef.current;
+    if (!selected && nextJobs.length > 0 && !reportDeepLinkLoadedRef.current && !target.jobId && !target.documentId) {
+      selectJob(nextJobs[0].job_id);
     }
 
     const running = nextJobs.some((item) => item.status === "running");
@@ -2583,10 +2651,26 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     let timer = null;
+    let restartPending = connectionAttempt > 0;
 
     const bootstrap = async () => {
-      setConnectionState("starting");
       try {
+        if (isTauri()) {
+          // The window is usable immediately. Wait for the shell to verify the server
+          // before reading jobs or allowing uploads on a possibly occupied port.
+          // A retry starts a fresh effect, cancelling the previous status poll first.
+          const info = restartPending ? await restartBackend() : await getDesktopRuntimeInfo();
+          restartPending = false;
+          if (cancelled) return;
+          if (["booting", "backend_starting"].includes(info.startup_state)) {
+            timer = setTimeout(bootstrap, 200);
+            return;
+          }
+          setRuntimeInfo(info);
+          if (!["backend_ready", "backend_attached"].includes(info.startup_state)) {
+            throw new Error(info.last_start_error || "Check the backend logs and retry.");
+          }
+        }
         const payload = await fetchBootstrap();
         if (cancelled) return;
         setStatusPayload({
@@ -2602,35 +2686,31 @@ export default function App() {
         setBackendReady(Boolean(payload.backend_ready));
         setConnectionState(payload.backend_ready ? "ready" : "unavailable");
         setJobs(Array.isArray(payload.latest_jobs) ? payload.latest_jobs : []);
-        if ((payload.latest_jobs || []).length > 0) {
-          setSelectedJobId(payload.latest_jobs[0].job_id);
+        const target = reportDeepLinkRef.current;
+        if (!selectedJobIdRef.current && !target.jobId && !target.documentId && !reportDeepLinkLoadedRef.current) {
+          selectJob(payload.latest_jobs?.[0]?.job_id || null);
         }
-        pushEvent("Desktop bootstrap loaded.", "info", "bootstrap-loaded");
+        pushEvent("PaperEval is connected.", "info", "bootstrap-loaded");
       } catch (err) {
         if (cancelled) return;
         setConnectionState("unavailable");
         setBackendReady(false);
-        if (err instanceof DesktopApiError) {
-          const msg = toUiErrorMessage(err);
-          setLastError(msg);
-          pushEvent(msg, "error", "bootstrap-error");
-        } else {
-          const msg = String(err?.message || err || "Bootstrap failed");
-          setLastError(msg);
-          pushEvent(msg, "error", "bootstrap-error-raw");
-        }
-      } finally {
-        await refreshRuntimeInfo();
+        const msg = toUiErrorMessage(err);
+        setLastError(msg);
+        pushEvent(msg, "error", "bootstrap-error");
+        if (isTauri()) return;
       }
+      if (!cancelled) timer = setTimeout(pollLoop, 1200);
     };
 
     const pollLoop = async () => {
       if (cancelled) return;
       let nextDelay = 3000;
       try {
-        nextDelay = await refreshStatusAndJobs();
-        await refreshRuntimeEvents();
+        nextDelay = await refreshStatusAndJobs(() => cancelled);
+        if (!cancelled) await refreshRuntimeEvents();
       } catch (err) {
+        if (cancelled) return;
         setBackendReady(false);
         setConnectionState("unavailable");
         const msg = toUiErrorMessage(err);
@@ -2643,11 +2723,7 @@ export default function App() {
       }
     };
 
-    bootstrap().finally(() => {
-      if (!cancelled) {
-        timer = setTimeout(pollLoop, 1200);
-      }
-    });
+    bootstrap();
 
     return () => {
       cancelled = true;
@@ -2655,33 +2731,30 @@ export default function App() {
         clearTimeout(timer);
       }
     };
-  }, []);
+  }, [connectionAttempt]);
 
   useEffect(() => {
     if (!selectedJob) {
       return;
     }
 
-    if (selectedJob.status === "completed") {
-      setWorkflowStep((prev) => (prev === "review" ? prev : "monitoring"));
-      setNextStepText("Selected job is completed. Click Load Latest Report.");
-      return;
-    }
+    if (selectedJob.status === "completed") return;
+    reportAttemptRef.current = null;
     if (selectedJob.status === "failed") {
       setWorkflowStep("monitoring");
-      setNextStepText(failureNextStep(selectedJob, activeProvider));
+      setNextStepText(failureNextStep(selectedJob.message));
       return;
     }
     if (selectedJob.status === "running") {
       setWorkflowStep("monitoring");
-      setNextStepText("Job is running. Wait for completion, then load report.");
+      setNextStepText("Your report will appear here when the analysis finishes.");
       return;
     }
     if (selectedJob.status === "queued") {
       setWorkflowStep("submitted");
       setNextStepText("Job is queued. Monitor Active Work.");
     }
-  }, [selectedJob, activeProvider]);
+  }, [selectedJob?.job_id, selectedJob?.status, selectedJob?.status === "failed" ? selectedJob.message : null]);
 
   const handleSubmit = async () => {
     const valid = validateInput();
@@ -2699,18 +2772,24 @@ export default function App() {
       let result;
       if (sourceMode === "url") {
         const { resolvedUrl, normalizedDoi } = resolveUrlAndDoiInputs(url, doi);
-        result = await submitFromUrl(resolvedUrl, normalizedDoi || null);
+        result = await submitFromUrl(resolvedUrl, normalizedDoi || null, activeProvider);
       } else {
-        result = await submitFromUpload(mainFile, supplementFiles);
+        result = await submitFromUpload(mainFile, supplementFiles, activeProvider);
       }
       setWorkflowStep("submitted");
       setNextStepText("Job submitted. Monitor progress in Active Work.");
-      pushEvent(`Submitted document ${result.document_id} (job ${result.job_id}).`, "info", "submit-success");
+      pushEvent(`Submitted document ${result.document_id} (job ${result.job_id}).`, "info", `submit-success-${result.job_id}`);
 
-      const jobsPayload = await fetchJobs({ sort: "updated_at:desc", limit: 250, offset: 0 });
-      const nextJobs = Array.isArray(jobsPayload.items) ? jobsPayload.items : [];
-      setJobs(nextJobs);
-      setSelectedJobId(result.job_id);
+      // The submission is already accepted. A slow or failed refresh must not
+      // restore the previous report or cause the user to submit a duplicate.
+      jobRefreshRef.current += 1;
+      selectJob(result.job_id, { manual: true });
+      setJobs((prev) => prev.some((job) => job.job_id === result.job_id)
+        ? prev
+        : [{ ...result, source_kind: sourceMode, status: "queued", progress: 0 }, ...prev]);
+      refreshStatusAndJobs().catch(() => {
+        pushEvent("Job submitted. Waiting for the next status update.", "warning", "submit-refresh");
+      });
     } catch (err) {
       const msg = toUiErrorMessage(err);
       pushEvent(`Submit failed: ${msg}`, "error", "submit-failed");
@@ -2757,11 +2836,16 @@ export default function App() {
       return;
     }
 
+    selectJob(targetJob.job_id, { manual: source === "manual" });
+    reportAttemptRef.current = targetJob.job_id;
+    const request = ++reportRequestRef.current;
     setLoadBusy(true);
+    setLoadError("");
+    setLoadedReport(null);
+    setReportSaved(false);
+    setWorkflowStep("review");
+    setNextStepText(`Loading the report for job #${targetJob.job_id}…`);
     try {
-      if (selectedJobId !== targetJob.job_id) {
-        setSelectedJobId(targetJob.job_id);
-      }
       const [summary, full, mediaResult, saveStatus] = await Promise.all([
         fetchReportSummary(targetJob.document_id),
         fetchReport(targetJob.document_id),
@@ -2770,78 +2854,72 @@ export default function App() {
           .catch((error) => ({ ok: false, error })),
         fetchReportSaveStatus(targetJob.document_id).catch(() => ({ saved: false })),
       ]);
-      const media = mediaResult?.ok ? mediaResult.payload : { figures: [], tables: [] };
-      setReportSummary(summary);
+      if (request !== reportRequestRef.current) return;
+      const media = mediaResult.ok ? mediaResult.payload : null;
+      let mediaError = "";
+      if (!mediaResult.ok) {
+        mediaError = `Visual media links are unavailable for this report. ${toUiErrorMessage(mediaResult.error)}`;
+      } else if (!Array.isArray(media?.figures) && !Array.isArray(media?.tables)) {
+        mediaError = "Visual media links are unavailable for this report.";
+      }
+      setLoadedReport({
+        jobId: targetJob.job_id,
+        documentId: targetJob.document_id,
+        summary, full, media, mediaError,
+      });
       if (summary?.report_status !== "ready") {
-        setReportPayload(null);
-        setReportSaved(false);
-        setDocumentMedia({ figures: [], tables: [] });
-        setMediaError("");
+        const failed = summary?.report_status === "failed";
+        const diagnostics = full?.analysis_diagnostics || full?.summary_json?.analysis_diagnostics;
+        const guidance = failed
+          ? rerunGuidance(summary, (diagnostics?.diagnostics || diagnostics)?.provider)
+          : "Report is not ready yet. Check the job status and try again.";
         setWorkflowStep("review");
-        setNextStepText("Report failed validation. Fix the configured model/API issue and rerun analysis.");
-        pushEvent(
-          summary?.executive_summary || "Report failed validation and was not loaded.",
-          "error",
-          `load-report-invalid-${targetJob.job_id}`
-        );
+        setNextStepText(guidance);
+        pushEvent(summary?.executive_summary || guidance, failed ? "error" : "info", `load-report-invalid-${targetJob.job_id}`);
         return;
       }
-      setReportPayload(full);
       setReportSaved(Boolean(saveStatus?.saved));
-      setDocumentMedia({
-        figures: Array.isArray(media?.figures) ? media.figures : [],
-        tables: Array.isArray(media?.tables) ? media.tables : [],
-      });
-      if (mediaResult?.ok) {
-        const figureCount = Array.isArray(media?.figures) ? media.figures.length : 0;
-        const tableCount = Array.isArray(media?.tables) ? media.tables.length : 0;
+      if (source === "deep-link" && reportDeepLinkRef.current.openDetail) {
+        setDetailViewOpen(true);
+        setDetailViewExpanded(true);
+      }
+      if (mediaResult.ok) {
+        const figureCount = asArray(media?.figures).length;
+        const tableCount = asArray(media?.tables).length;
         pushEvent(
           `Loaded media assets: ${figureCount} figure item${figureCount === 1 ? "" : "s"}, ${tableCount} table item${tableCount === 1 ? "" : "s"}.`,
           "info",
           "load-media-counts"
         );
       }
-      if (!mediaResult?.ok) {
-        const reason = toUiErrorMessage(mediaResult?.error || "Unknown media error.");
-        setMediaError(`Visual media links are unavailable for this report. ${reason}`);
-      } else if (Array.isArray(media?.figures) || Array.isArray(media?.tables)) {
-        setMediaError("");
-      } else {
-        setMediaError("Visual media links are unavailable for this report.");
-      }
       setWorkflowStep("review");
-      setNextStepText("Report loaded. Review modality sections and discrepancies.");
+      setNextStepText("Your report is ready. Open Detailed Analysis to review the evidence.");
       pushEvent(
-        `${source === "deep-link" ? "Loaded linked report" : "Loaded latest completed report"} for job ${targetJob.job_id} (document ${targetJob.document_id}).`,
+        `Loaded report for job #${targetJob.job_id} (document ${targetJob.document_id}).`,
         "info",
         `load-report-success-${targetJob.job_id}`
       );
     } catch (err) {
+      if (request !== reportRequestRef.current) return;
       const msg = toUiErrorMessage(err);
+      setLoadError(msg);
+      setNextStepText("The report could not be loaded. Use Load Latest Report to try again.");
       setLastError(msg);
-      setDocumentMedia({ figures: [], tables: [] });
-      setReportSaved(false);
-      setMediaError("");
       pushEvent(`Failed to load report: ${msg}`, "error", "load-report-failed");
     } finally {
-      setLoadBusy(false);
+      if (request === reportRequestRef.current) setLoadBusy(false);
     }
-  };
-
-  const handleLoadReport = async () => {
-    const targetJob = selectedJob?.status === "completed" ? selectedJob : latestCompletedJob;
-    await loadReportForJob(targetJob);
   };
 
   useEffect(() => {
     const target = reportDeepLinkRef.current;
-    if (reportDeepLinkLoadedRef.current || (!target.jobId && !target.documentId)) {
+    if (!backendReady || reportDeepLinkLoadedRef.current || (!target.jobId && !target.documentId)) {
       return;
     }
     let cancelled = false;
     const findLinkedJob = () =>
       jobs.find((item) => {
-        if (target.jobId && Number(item.job_id) === target.jobId) return true;
+        if (target.jobId) return Number(item.job_id) === target.jobId;
         if (target.documentId && Number(item.document_id) === target.documentId) return true;
         return false;
       }) || null;
@@ -2850,34 +2928,27 @@ export default function App() {
       let targetJob = findLinkedJob();
       if (!targetJob && target.jobId) {
         try {
-          const fetched = await fetchJob(target.jobId);
-          const fetchedJobId = Number(fetched?.job_id || fetched?.id || 0);
-          if (cancelled || !fetchedJobId) return;
-          targetJob = {
-            job_id: fetchedJobId,
-            document_id: fetched.document_id,
-            status: fetched.status,
-            progress: fetched.progress,
-            message: fetched.message || "",
-            created_at: fetched.created_at,
-            updated_at: fetched.updated_at,
-            source_kind: fetched.source_kind || fetched.source_type || "url",
-          };
+          targetJob = await fetchJobRow(target.jobId);
+          if (cancelled || reportDeepLinkLoadedRef.current) return;
           setJobs((prev) => {
             if (prev.find((item) => item.job_id === targetJob.job_id)) return prev;
             return [targetJob, ...prev];
           });
         } catch (err) {
-          if (!cancelled) {
+          if (!cancelled && !reportDeepLinkLoadedRef.current) {
+            if (err.statusCode === 404) {
+              showMissingJob(target.jobId);
+              return;
+            }
             pushEvent(`Linked report job could not be loaded: ${toUiErrorMessage(err)}`, "error", "deep-link-job-load-failed");
           }
           return;
         }
       }
-      if (!targetJob || cancelled) {
+      if (!targetJob || cancelled || reportDeepLinkLoadedRef.current) {
         return;
       }
-      setSelectedJobId(targetJob.job_id);
+      selectJob(targetJob.job_id);
       if (targetJob.status !== "completed") {
         if (!deepLinkWaitingNotifiedRef.current) {
           deepLinkWaitingNotifiedRef.current = true;
@@ -2887,26 +2958,34 @@ export default function App() {
       }
       reportDeepLinkLoadedRef.current = true;
       await loadReportForJob(targetJob, { source: "deep-link" });
-      if (target.openDetail && !cancelled) {
-        setDetailViewOpen(true);
-        setDetailViewExpanded(true);
-      }
     };
 
     loadLinkedReport();
     return () => {
       cancelled = true;
     };
-  }, [jobs]);
+  }, [jobs, backendReady]);
+
+  // Polls replace the row object. Fetch once per selection, even if a request
+  // fails, and let an explicit link choose its own job and reader mode first.
+  useEffect(() => {
+    const target = reportDeepLinkRef.current;
+    if (!reportDeepLinkLoadedRef.current && (target.jobId || target.documentId)) return;
+    if (!backendReady || selectedJob?.status !== "completed" ||
+        selectedJobIdRef.current !== selectedJob.job_id || reportAttemptRef.current === selectedJob.job_id) return;
+    loadReportForJob(selectedJob, { source: "automatic" });
+  }, [selectedJob?.job_id, selectedJob?.status, backendReady]);
 
   const handleSaveReport = async () => {
     if (!selectedJob || selectedJob.status !== "completed") {
       pushEvent("Save Report requires a completed job selection.", "warning", "save-not-completed");
       return;
     }
+    const request = reportRequestRef.current;
     setSaveBusy(true);
     try {
       const payload = await saveReport(selectedJob.document_id);
+      if (request !== reportRequestRef.current) return;
       setReportSaved(true);
       pushEvent(
         `Saved report for document ${selectedJob.document_id} at ${payload?.saved_path || "saved_reports folder"}.`,
@@ -2914,28 +2993,21 @@ export default function App() {
         "save-report-success"
       );
     } catch (err) {
+      if (request !== reportRequestRef.current) return;
       const msg = toUiErrorMessage(err);
       pushEvent(`Save report failed: ${msg}`, "error", "save-report-failed");
       setLastError(msg);
     } finally {
-      setSaveBusy(false);
+      if (request === reportRequestRef.current) setSaveBusy(false);
     }
   };
 
-  const handleRetryBackend = async () => {
-    try {
-      setConnectionState("starting");
-      pushEvent("Retrying backend startup...", "info", "retry-backend");
-      await restartBackend();
-      await refreshStatusAndJobs();
-      pushEvent("Backend retry command completed.", "info", "retry-backend-complete");
-      await refreshRuntimeInfo();
-    } catch (err) {
-      const msg = toUiErrorMessage(err);
-      setConnectionState("unavailable");
-      pushEvent(`Backend retry failed: ${msg}`, "error", "retry-backend-failed");
-      setLastError(msg);
-    }
+  const handleRetryBackend = () => {
+    setConnectionState("starting");
+    setBackendReady(false);
+    setLastError("");
+    pushEvent("Reconnecting to PaperEval…", "info", "retry-backend");
+    setConnectionAttempt((attempt) => attempt + 1);
   };
 
   const handleOpenLogs = async () => {
@@ -3065,13 +3137,12 @@ export default function App() {
     });
   };
 
-  const openTableViewer = (title, tablePreview, sourceHref = "") => {
-    const normalized = normalizeTablePreview(tablePreview);
-    if (!normalized) return;
+  const openTableViewer = (title, tablePreview, sourceHref, imageHref) => {
     setAssetViewer({
       kind: "table",
       title: String(title || "Table"),
-      tablePreview: normalized,
+      tablePreview,
+      imageHref,
       sourceHref: String(sourceHref || ""),
     });
   };
@@ -3127,113 +3198,115 @@ export default function App() {
           ? "Local CPU"
           : "Local GPU";
   const grobidReady = Boolean(statusPayload?.grobid?.ready);
+  const nativeParser = statusPayload?.grobid?.parser === "native";
+  // The initial desktop response can arrive before the parser health check.
+  const parserPending = !statusPayload?.grobid;
+  const starting = connectionState === "starting";
+  const pendingLabel = starting ? "Checking…" : "Unavailable";
+  const activeStep = WORKFLOW_STEPS.findIndex((step) => step.id === workflowStep);
 
   return (
     <div className="app-shell">
       <header className="top-bar">
-        <div>
-          <h1>PaperEval Desktop V8</h1>
-          <p>Guided multimodal paper evaluation with deterministic lifecycle control. Build marker: HF3.</p>
-          <p className="runtime-marker-line" title={runtimeMarkerTitle}>{runtimeMarkerLine}</p>
+        <img className="app-icon" src="./PaperEval-icon.png" alt="" />
+        <div className="app-title">
+          <h1>PaperEval <span>Desktop V8</span></h1>
+          <p className="runtime-marker-line" title={runtimeMarkerTitle}>
+            {starting ? "Starting the analysis service…" : runtimeMarkerLine} · HF3
+          </p>
         </div>
         <div className="top-actions">
           <button onClick={handleOpenLogs}>Open Logs</button>
-          <button onClick={handleRetryBackend}>Retry Backend</button>
+          <button disabled={starting} onClick={handleRetryBackend}>Retry Backend</button>
         </div>
       </header>
 
-      <section className="health-bar card">
+      <section className="health-bar card" aria-label="System status">
         <div className="health-item">
-          <label>Backend</label>
-          <strong className={backendReady ? "ok" : "bad"}>
-            {connectionState === "starting" ? "Starting" : backendReady ? "Ready" : "Unavailable"}
+          <span>Backend</span>
+          <strong className={starting ? "warn" : backendReady ? "ok" : "bad"}>
+            {starting ? "Starting" : backendReady ? "Ready" : "Unavailable"}
           </strong>
         </div>
         <div className="health-item">
-          <label>Models</label>
-          <strong className={modelReady ? "ok" : "bad"}>
-            {modelLabel}
+          <span>Models</span>
+          <strong className={!backendReady ? "muted" : modelReady ? "ok" : "bad"}>
+            {backendReady ? modelLabel : pendingLabel}
           </strong>
         </div>
         <div className="health-item">
-          <label>GROBID</label>
-          <strong className={grobidReady ? "ok" : "bad"}>
-            {grobidReady ? "Ready" : "Unavailable"}
+          <span>{parserPending || nativeParser ? "PDF parser" : "GROBID"}</span>
+          <strong className={!backendReady || parserPending ? "muted" : nativeParser || grobidReady ? "ok" : "bad"}>
+            {!backendReady ? pendingLabel : parserPending ? "Checking…" : nativeParser ? "Native" : grobidReady ? "Ready" : "Unavailable"}
           </strong>
         </div>
         <div className="health-item">
-          <label>Processing</label>
-          <strong>{isPaused ? "Paused" : processing.running ? "Running" : "Stopped"}</strong>
+          <span>Processing</span>
+          <strong>{!backendReady ? pendingLabel : isPaused ? "Paused" : processing.running ? "Running" : "Stopped"}</strong>
         </div>
         <div className="health-item">
-          <label>Inflight</label>
-          <strong>
-            {inflight}/{workerCapacity}
-          </strong>
+          <span>In flight</span>
+          <strong>{backendReady ? `${inflight} / ${workerCapacity}` : "—"}</strong>
         </div>
       </section>
-
-      <section className="connection-card card">
-        <div className="section-head">Connection</div>
-        <div className="connection-body">
-          <div className={`connection-badge ${backendReady ? "ok" : connectionState === "starting" ? "warn" : "bad"}`}>
-            {backendReady ? "Backend Ready" : connectionState === "starting" ? "Backend Starting" : "Backend Unavailable"}
-          </div>
-          <div className="connection-text">
-            {backendReady
-              ? "Workflow actions are enabled."
-              : "Source selection and validation remain available while reconnecting."}
-          </div>
+      {!backendReady && (
+        <div className={`connection-card ${starting ? "" : "bad"}`} role="status">
+          {starting ? "Starting the backend." : lastError || "Backend unavailable."} You can select and validate a source while waiting.
         </div>
-      </section>
+      )}
 
       <main className="workspace-grid">
         <section className="card panel workflow-panel">
-          <div className="section-head">Workflow</div>
+          <h2 className="section-head">Workflow <small>Step {activeStep + 1} of {WORKFLOW_STEPS.length}</small></h2>
           <div className="workflow-scroll">
-            <div className="next-step">Next step: {nextStepText}</div>
-
-            <div className="step-list">
+            <div className="step-list" aria-label="Workflow progress">
               {WORKFLOW_STEPS.map((step, idx) => {
-                const activeIdx = WORKFLOW_STEPS.findIndex((item) => item.id === workflowStep);
-                const state = idx < activeIdx ? "done" : idx === activeIdx ? "active" : "pending";
+                const state = idx < activeStep ? "done" : idx === activeStep ? "active" : "pending";
                 return (
-                  <div key={step.id} className={`step-item ${state}`}>
-                    <span>{idx + 1}. {step.label}</span>
-                    <small>{state}</small>
+                  <div key={step.id} className={`step-item ${state}`} aria-current={state === "active" ? "step" : undefined} title={`${step.label} · ${state}`}>
+                    <span>{state === "done" ? "✓" : idx + 1}</span>
+                    <small>{step.label.split(" ")[0]}</small>
                   </div>
                 );
               })}
             </div>
 
+            <div className="next-step" role="status">{nextStepText}</div>
             <div className="subsection">
-              <h3>Step 1: Select Source</h3>
-              <label className="radio-row">
-                <input
-                  type="radio"
-                  checked={sourceMode === "url"}
-                  onChange={() => {
-                    setSourceMode("url");
-                    setValidation({ valid: null, message: "Source changed. Click Validate Input to continue." });
-                    setWorkflowStep("select_source");
-                    setNextStepText("Enter URL/DOI and click Validate.");
-                  }}
-                />
-                <span>From URL / DOI</span>
-              </label>
-              <label className="radio-row">
-                <input
-                  type="radio"
-                  checked={sourceMode === "upload"}
-                  onChange={() => {
-                    setSourceMode("upload");
-                    setValidation({ valid: null, message: "Source changed. Click Validate Input to continue." });
-                    setWorkflowStep("select_source");
-                    setNextStepText("Choose a main PDF and click Validate.");
-                  }}
-                />
-                <span>From Upload</span>
-              </label>
+              <div className="source-action-row">
+                <h3>1. Select Source</h3>
+                <button type="button" onClick={handleClearSourceInputs}>Clear Inputs</button>
+              </div>
+              <div className="source-modes" role="radiogroup" aria-label="Source type">
+                <label className="radio-row">
+                  <input
+                    type="radio"
+                    name="source-type"
+                    checked={sourceMode === "url"}
+                    onChange={() => {
+                      setSourceMode("url");
+                      setValidation({ valid: null, message: "Source changed. Click Validate Input to continue." });
+                      setWorkflowStep("select_source");
+                      setNextStepText("Enter URL/DOI and click Validate.");
+                    }}
+                  />
+                  <span>From URL / DOI</span>
+                </label>
+                <label className="radio-row">
+                  <input
+                    type="radio"
+                    name="source-type"
+                    checked={sourceMode === "upload"}
+                    onChange={() => {
+                      setSourceMode("upload");
+                      setValidation({ valid: null, message: "Source changed. Click Validate Input to continue." });
+                      setWorkflowStep("select_source");
+                      setNextStepText("Choose a main PDF and click Validate.");
+                    }}
+                  />
+                  <span>From Upload</span>
+                </label>
+              </div>
 
               <div className="field-grid">
                 <label>
@@ -3289,25 +3362,28 @@ export default function App() {
                   />
                 </label>
               </div>
-              <div className="source-action-row">
-                <button type="button" onClick={handleClearSourceInputs}>
-                  Clear Inputs
-                </button>
-              </div>
-              <div className="hint">Tip: entering URL/DOI switches to URL mode; selecting files switches to Upload mode.</div>
+              <div className="hint">Typing selects URL / DOI. Choosing files selects Upload.</div>
               {mainFile && <div className="hint">Main PDF: {mainFile.name}</div>}
               {supplementFiles.length > 0 && <div className="hint">Supplements: {supplementFiles.length} selected</div>}
             </div>
 
             <div className="subsection">
-              <h3>Step 2: Validate Input</h3>
-              <div className={`validation ${validationClass}`}>{validation.message}</div>
-              <button onClick={validateInput}>Validate</button>
+              <div className="source-action-row">
+                <h3>2. Validate Input</h3>
+                <button onClick={validateInput}>Validate</button>
+              </div>
+              <div role="status" className={`validation ${validationClass}`}>{validation.message}</div>
             </div>
 
             <div className="subsection">
-              <h3>Step 3: Submit</h3>
-              <button disabled={!canSubmit} onClick={handleSubmit}>
+              <h3>3. Submit</h3>
+              {isHosted && (
+                <p className="provider-note">
+                  Submitting sends paper excerpts and images to OpenAI. Only submit material you can share.
+                  {!modelReady && " OpenAI is unavailable. Check the project configuration."}
+                </p>
+              )}
+              <button className="primary submit" disabled={!canSubmit} onClick={handleSubmit}>
                 {submitBusy ? "Submitting..." : "Submit Analysis"}
               </button>
               {!backendReady && <div className="hint">Submission is disabled while backend is unavailable.</div>}
@@ -3324,7 +3400,7 @@ export default function App() {
         </section>
 
         <section className="card panel active-panel">
-          <div className="section-head">Active Work</div>
+          <h2 className="section-head">Active Work <small>{jobs.length} {jobs.length === 1 ? "job" : "jobs"}</small></h2>
           <div className="table-wrap">
             <table>
               <thead>
@@ -3346,17 +3422,22 @@ export default function App() {
                   <tr
                     key={item.job_id}
                     className={jobRowClassName(item, selectedJobId)}
-                    onClick={() => setSelectedJobId(item.job_id)}
+                    onClick={() => selectJob(item.job_id, { manual: true })}
                   >
-                    <td>#{item.job_id} / doc {item.document_id}</td>
+                    <td>
+                      <button className="job-select" aria-pressed={item.job_id === selectedJobId} aria-label={`Select job ${item.job_id}, document ${item.document_id}`}>
+                        #{item.job_id}<small>Doc {item.document_id}</small>
+                      </button>
+                    </td>
                     <td>{sourceKindLabel(item.source_kind)}</td>
                     <td>
-                      <span className={`job-status-pill ${jobStatusClass(item.status)}`}>
-                        {jobStatusLabel(item.status)}
-                      </span>
+                      <JobStatusPill job={item} reportStatus={item.job_id === selectedJobId ? reportSummary?.report_status : null} />
                     </td>
-                    <td>{formatJobProgress(item)}</td>
-                    <td>{item.updated_at ? formatEtDateTime(item.updated_at) : "-"}</td>
+                    <td>
+                      {formatJobProgress(item)}
+                      {item.status === "running" && <progress value={item.progress} max={1} aria-label={`Job ${item.job_id} progress`} />}
+                    </td>
+                    <td><time dateTime={item.updated_at}>{item.updated_at ? formatEtDateTime(item.updated_at) : "-"}</time></td>
                   </tr>
                 ))}
               </tbody>
@@ -3365,7 +3446,11 @@ export default function App() {
 
           <div className="subsection">
             <h3>Selected Job Details</h3>
-            {!selectedJob && <p className="empty">No job selected.</p>}
+            {!selectedJob && (
+              <p className="empty">
+                {missingJobId ? `Job ${missingJobId} is unavailable. Select another job or submit the paper again.` : "No job selected."}
+              </p>
+            )}
             {selectedJob && (
               <>
                 <div className="detail-grid">
@@ -3373,18 +3458,16 @@ export default function App() {
                   <div>Document ID</div><div>{selectedJob.document_id}</div>
                   <div>Status</div>
                   <div>
-                    <span className={`job-status-pill ${jobStatusClass(selectedJob.status)}`}>
-                      {jobStatusLabel(selectedJob.status)}
-                    </span>
+                    <JobStatusPill job={selectedJob} reportStatus={reportSummary?.report_status} />
                   </div>
                   <div>Progress</div><div>{formatJobProgress(selectedJob)}</div>
-                  <div>Message</div><div>{selectedJob.message || "-"}</div>
+                  <div>Message</div><div>{reportFailed ? "Processing finished. The report failed validation." : selectedJob.message || "-"}</div>
                 </div>
                 {selectedJob.status === "failed" && (
                   <div className="failure-callout">
                     <strong>Failure Reason</strong>
                     <p>{selectedJob.message || "No error details were provided by backend."}</p>
-                    <p className="hint">Next step: {failureNextStep(selectedJob, activeProvider)}</p>
+                    <p className="hint">Next step: {failureNextStep(selectedJob.message)}</p>
                   </div>
                 )}
               </>
@@ -3393,22 +3476,26 @@ export default function App() {
         </section>
 
         <section className="card panel report-panel">
-          <div className="section-head">Report</div>
-          <div className="report-scroll">
+          <h2 className="section-head">
+            <span>Report{selectedJob && ` · Job #${selectedJob.job_id}`}</span>
+            {selectedJob && <small>Document {selectedJob.document_id}</small>}
+          </h2>
+          <div className="report-scroll" key={selectedJobId}>
             <div className="button-row">
-              <button disabled={!canLoadReport} onClick={handleLoadReport}>
-                {loadBusy ? "Loading..." : "Load Latest Report"}
+              <button disabled={!canLoadReport} onClick={() => loadReportForJob(selectedJob)}>
+                {loadBusy ? "Loading…" : currentReport ? "Refresh Report" : "Load Latest Report"}
               </button>
               <button disabled={!reportPayload || saveBusy || reportSaved} onClick={handleSaveReport}>
-                {saveBusy ? "Saving..." : reportSaved ? "Report Saved" : "Save Report"}
+                {saveBusy ? "Saving..." : reportPayload && reportSaved ? "Report Saved" : "Save Report"}
               </button>
               <button disabled={!reportSummary?.export_url} onClick={handleExportReport}>Export Report JSON</button>
-              <button disabled={!reportPayload} onClick={handleOpenDetailView}>Open Detailed Analysis</button>
+              <button className="primary" disabled={!reportPayload} onClick={handleOpenDetailView}>Open Detailed Analysis</button>
             </div>
 
-            <div className="report-status">
-              Report: {reportSummary?.report_status === "ready" ? "Ready" : reportFailed || selectedJob?.status === "failed" ? "Failed" : "Not Ready"}
+            <div className="report-status" role="status">
+              Report: {loadBusy ? "Loading…" : loadError ? "Unable to load" : reportSummary?.report_status === "ready" ? "Ready" : reportFailed || selectedJob?.status === "failed" ? "Failed" : "Not Ready"}
             </div>
+            {loadError && <div className="failure-inline">{loadError}</div>}
             {reportFailed && (
               <div className="failure-inline">
                 {reportSummary?.executive_summary || "Report failed validation and was not loaded."}
@@ -3416,7 +3503,7 @@ export default function App() {
             )}
             {rerunRecommended && (
               <div className="failure-inline">
-                {rerunGuidance(activeProvider, reportFailed)}
+                {rerunGuidance(reportSummary, reportProvider)}
               </div>
             )}
             {reportWarnings.length > 0 && (
@@ -3435,6 +3522,7 @@ export default function App() {
 
             <div className="subsection report-executive">
               <h3>Executive Summary</h3>
+              {paperHeading}
               {!reportPayload && <p className="empty">{reportFailed ? "No valid report available." : "No report loaded yet."}</p>}
               {reportPayload && displayExecutiveSectionCards.length === 0 && executiveParagraphs.length === 0 && (
                 <p className="empty">No executive summary available.</p>
@@ -3573,6 +3661,11 @@ export default function App() {
               </div>
               <div className="diag-block">
                 <div>API Base: {API_BASE}</div>
+                <div>Current provider: {activeProvider || "Connecting"}</div>
+                {currentReport && <div>Report provider: {reportProvider || "Unknown"}</div>}
+                {isHosted && (
+                  <div>Extraction: {statusPayload.openai_text_model} · Vision: {statusPayload.openai_vision_model} · Synthesis: {statusPayload.openai_deep_model}</div>
+                )}
                 <div>Backend Ready: {String(backendReady)}</div>
                 <div>Desktop PID: {runtimeInfo?.desktop_pid || runtimeInfo?.desktop_instance_pid || "unknown"}</div>
                 <div>Backend PID: {runtimeInfo?.backend_pid || "unknown"}</div>
@@ -3911,7 +4004,7 @@ export default function App() {
                 )}
                 {reportPromptBudget && (
                   <div className="multimodal-quality-block">
-                    <strong>Local context budget</strong>
+                    <strong>Context budget</strong>
                     <div className="multimodal-quality-grid">
                       <div>Prompt calls</div>
                       <div>{formatCount(reportPromptBudgetTotals.prompt_calls)}</div>
@@ -3973,9 +4066,11 @@ export default function App() {
         </section>
       </main>
 
-      {detailViewOpen && (
+      {detailViewOpen && reportPayload && (
         <div className="detail-modal-backdrop" onClick={closeDetailView}>
           <section
+            role="dialog"
+            aria-label="Detailed Analysis"
             className={`detail-modal card${detailViewExpanded ? " is-expanded" : ""}`}
             style={{
               "--detail-text-zoom": detailTextZoom,
@@ -3991,7 +4086,7 @@ export default function App() {
               title={detailViewExpanded ? "Restore size before moving this report window." : "Drag this header to move the report window."}
             >
               <div className="detail-modal-title">
-                <h3>Detailed Analysis</h3>
+                <h3>Detailed Analysis · Job #{selectedJob?.job_id}</h3>
                 <span>{detailViewExpanded ? "Expanded reader view" : "Drag header to move"}</span>
               </div>
               <div className="detail-modal-controls" aria-label="Detailed analysis controls">
@@ -4066,7 +4161,7 @@ export default function App() {
                 <>
                   {rerunRecommended && (
                     <div className="failure-inline">
-                      {rerunGuidance(activeProvider, reportFailed)}
+                      {rerunGuidance(reportSummary, reportProvider)}
                     </div>
                   )}
                   {reportWarnings.length > 0 && (
@@ -4078,6 +4173,7 @@ export default function App() {
                   )}
                   <div className="subsection">
                     <h3>Executive Summary</h3>
+                    {paperHeading}
                     {displayExecutiveSectionCards.length === 0 && executiveParagraphs.length === 0 && <p className="empty">No executive summary available.</p>}
                     {displayExecutiveSectionCards.length > 0 && (
                       <div className="executive-section-grid detailed">
@@ -4283,7 +4379,7 @@ export default function App() {
                                           ) : null}
                                           <div className="detail-asset-meta">
                                             <span>{item.anchor || "anchor:n/a"}</span>
-                                            {item.page ? <span>Page {item.page}</span> : null}
+                                            {item.page && <span>{mediaPageLabel(item)}</span>}
                                             {imageHref ? (
                                               <button
                                                 type="button"
@@ -4313,7 +4409,7 @@ export default function App() {
                                                 type="button"
                                                 className="detail-link-button"
                                                 onClick={() =>
-                                                  openTableViewer(viewerTitle, tablePreview, sourceHref)
+                                                  openTableViewer(viewerTitle, tablePreview, sourceHref, imageHref)
                                                 }
                                               >
                                                 Open table view
@@ -4353,7 +4449,7 @@ export default function App() {
                                           )}
                                           {compactPreview && (
                                             <details className="detail-inline-preview">
-                                              <summary>Quick table preview</summary>
+                                              <summary>{imageHref ? "Extracted table · verify against image" : "Quick table preview"}</summary>
                                               <div className="detail-table-preview">
                                                 <div className="detail-table-caption">
                                                   Preview ({compactPreview.totalRows} rows, {compactPreview.totalCols} columns)
@@ -4489,9 +4585,9 @@ export default function App() {
         </div>
       )}
 
-      {assetViewer && (
+      {assetViewer && reportPayload && (
         <div className="detail-image-backdrop" onClick={() => setAssetViewer(null)}>
-          <section className="detail-image-modal card" onClick={(event) => event.stopPropagation()}>
+          <section role="dialog" aria-label="Asset viewer" className="detail-image-modal card" onClick={(event) => event.stopPropagation()}>
             <header className="detail-modal-header">
               <h3>
                 {assetViewer.title || (assetViewer.kind === "table" ? "Table" : assetViewer.kind === "document" ? "Document" : "Image")}
@@ -4504,11 +4600,14 @@ export default function App() {
                 )}
                 {assetViewer.kind === "image" && (
                   <>
-                    <button type="button" onClick={() => adjustImageZoom(-0.25)}>-</button>
-                    <button type="button" onClick={resetImageZoom}>100%</button>
-                    <button type="button" onClick={() => adjustImageZoom(0.25)}>+</button>
+                    <button type="button" aria-label="Zoom image out" onClick={() => adjustImageZoom(-0.25)}>-</button>
+                    <button type="button" aria-label="Reset image zoom" onClick={resetImageZoom}>100%</button>
+                    <button type="button" aria-label="Zoom image in" onClick={() => adjustImageZoom(0.25)}>+</button>
                     <span className="detail-zoom-badge">{Math.round((assetViewer.zoom || 1) * 100)}%</span>
                   </>
+                )}
+                {assetViewer.kind === "table" && assetViewer.imageHref && assetViewer.imageHref !== assetViewer.sourceHref && (
+                  <a href={assetViewer.imageHref} target="_blank" rel="noreferrer">Open image</a>
                 )}
                 {(assetViewer.kind === "table" && assetViewer.sourceHref) && (
                   <a href={assetViewer.sourceHref} target="_blank" rel="noreferrer">
@@ -4522,7 +4621,7 @@ export default function App() {
               <div className="detail-image-stage detail-table-stage">
                 <div className="detail-table-preview detail-table-preview-large">
                   <div className="detail-table-caption">
-                    Full table view ({assetViewer.tablePreview?.totalRows || 0} rows, {assetViewer.tablePreview?.totalCols || 0} columns)
+                    {assetViewer.imageHref ? "Extracted table · verify against image" : "Full table view"} ({assetViewer.tablePreview?.totalRows || 0} rows, {assetViewer.tablePreview?.totalCols || 0} columns)
                   </div>
                   <table>
                     {assetViewer.tablePreview?.columns?.length > 0 && (
@@ -4571,7 +4670,7 @@ export default function App() {
         </div>
       )}
 
-      <footer className={`event-bar ${eventBar.level}`}>
+      <footer className={`event-bar ${eventBar.level}`} role="status">
         <span>{eventBar.text}</span>
         <span>{eventBar.ts}</span>
       </footer>

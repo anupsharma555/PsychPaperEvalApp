@@ -134,6 +134,7 @@ def test_openai_provider_routes_text_without_temperature(monkeypatch) -> None:
         return _Response()
 
     monkeypatch.setattr(llm.settings, "llm_provider", "openai")
+    monkeypatch.setattr(llm.settings, "openai_api_calls_enabled", True)
     monkeypatch.setattr(llm.settings, "psychpaper_openai_api_key", "OPENAI_API_KEY_FOR_TESTS")
     monkeypatch.setattr(llm.settings, "openai_api_key", "OPENAI_API_KEY_FOR_TESTS")
     monkeypatch.setattr(llm.settings, "openai_api_mode", "responses")
@@ -184,6 +185,7 @@ def test_openai_provider_routes_vision_images(monkeypatch, tmp_path) -> None:
         return _Response()
 
     monkeypatch.setattr(llm.settings, "llm_provider", "openai")
+    monkeypatch.setattr(llm.settings, "openai_api_calls_enabled", True)
     monkeypatch.setattr(llm.settings, "psychpaper_openai_api_key", "OPENAI_API_KEY_FOR_TESTS")
     monkeypatch.setattr(llm.settings, "openai_api_key", "OPENAI_API_KEY_FOR_TESTS")
     monkeypatch.setattr(llm.settings, "openai_api_mode", "responses")
@@ -201,6 +203,7 @@ def test_openai_provider_routes_vision_images(monkeypatch, tmp_path) -> None:
 
 def test_openai_usage_budget_blocks_expensive_reservation(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(openai_usage.settings, "llm_provider", "openai")
+    monkeypatch.setattr(openai_usage.settings, "openai_api_calls_enabled", True)
     monkeypatch.setattr(openai_usage.settings, "openai_usage_guardrails_enabled", True)
     monkeypatch.setattr(openai_usage.settings, "openai_usage_log_path", tmp_path / "ledger.jsonl")
     monkeypatch.setattr(openai_usage.settings, "openai_max_cost_per_run_usd", 0.001)
@@ -221,6 +224,7 @@ def test_openai_usage_budget_blocks_expensive_reservation(monkeypatch, tmp_path)
 
 def test_openai_usage_summary_groups_actuals(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(openai_usage.settings, "llm_provider", "openai")
+    monkeypatch.setattr(openai_usage.settings, "openai_api_calls_enabled", True)
     monkeypatch.setattr(openai_usage.settings, "openai_usage_guardrails_enabled", True)
     monkeypatch.setattr(openai_usage.settings, "openai_usage_log_path", tmp_path / "ledger.jsonl")
     monkeypatch.setattr(openai_usage.settings, "openai_max_cost_per_run_usd", 0.10)
@@ -250,8 +254,26 @@ def test_openai_usage_summary_groups_actuals(monkeypatch, tmp_path) -> None:
     assert summary["by_stage"]["figure"]["calls"] == 1
 
 
+def test_late_usage_replaces_an_uncertain_reservation_exactly_once() -> None:
+    entry = {"reservation_id": "example", "job_id": 1, "modality": "ocr", "created_day": "2025-01-02"}
+    rows = [
+        {**entry, "event_type": "reservation", "estimated_cost_usd": 0.02, "max_output_tokens": 80},
+        {**entry, "event_type": "actual", "status": "uncertain"},
+    ]
+    pending = openai_usage._summarize_rows(rows, job_id=1, day="2025-01-02")
+    assert pending["run_calls"] == pending["ocr_calls"] == 1
+    assert pending["month_cost_usd"] == 0.02
+    rows.append({**entry, "event_type": "actual", "status": "succeeded",
+                 "estimated_cost_usd": 0.01, "output_tokens": 42})
+    settled = openai_usage._summarize_rows(rows, job_id=1, day="2025-01-02")
+    assert settled["run_calls"] == settled["ocr_calls"] == 1
+    assert settled["run_output_tokens_reserved"] == 42
+    assert settled["run_cost_usd"] == settled["day_cost_usd"] == settled["month_cost_usd"] == 0.01
+
+
 def test_openai_usage_marks_abandoned_reservations_failed(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(openai_usage.settings, "llm_provider", "openai")
+    monkeypatch.setattr(openai_usage.settings, "openai_api_calls_enabled", True)
     monkeypatch.setattr(openai_usage.settings, "openai_usage_guardrails_enabled", True)
     monkeypatch.setattr(openai_usage.settings, "openai_usage_log_path", tmp_path / "ledger.jsonl")
     monkeypatch.setattr(openai_usage.settings, "openai_max_cost_per_run_usd", 0.013)
@@ -274,16 +296,18 @@ def test_openai_usage_marks_abandoned_reservations_failed(monkeypatch, tmp_path)
     )
 
     assert marked == 1
-    openai_usage.reserve_openai_call(
-        model="gpt-5-mini",
-        modality="text",
-        max_output_tokens=6000,
-        estimated_input_tokens=1000,
-    )
+    with pytest.raises(openai_usage.OpenAIBudgetExceeded, match="run budget"):
+        openai_usage.reserve_openai_call(
+            model="gpt-5-mini",
+            modality="text",
+            max_output_tokens=6000,
+            estimated_input_tokens=1000,
+        )
 
 
 def test_openai_mode_rejects_text_fallback_report(monkeypatch) -> None:
     monkeypatch.setattr(runner.settings, "llm_provider", "openai")
+    monkeypatch.setattr(runner.settings, "openai_api_calls_enabled", True)
 
     with pytest.raises(RuntimeError, match="refusing to create a fallback report"):
         runner._enforce_openai_stage_success(
@@ -296,6 +320,7 @@ def test_openai_mode_rejects_text_fallback_report(monkeypatch) -> None:
 
 def test_openai_mode_rejects_vision_fallback_report(monkeypatch) -> None:
     monkeypatch.setattr(runner.settings, "llm_provider", "openai")
+    monkeypatch.setattr(runner.settings, "openai_api_calls_enabled", True)
 
     with pytest.raises(RuntimeError, match="OpenAI figure analysis failed"):
         runner._enforce_openai_stage_success(

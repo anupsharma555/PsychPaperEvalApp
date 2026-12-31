@@ -13,10 +13,10 @@ test-backend: backend-test
 
 web-app:
 	npm --prefix $(DESKTOP_UI) run build
-	$(PYTHON) $(ROOT)/scripts/run_app.py --api-only --force --backend-port 8000 --llm-provider local --open-browser
+	$(PYTHON) $(ROOT)/scripts/run_app.py --api-only --backend-port 8000 --llm-provider auto --open-browser
 
 web-dev:
-	$(PYTHON) $(ROOT)/scripts/run_app.py --web --force --backend-port 8000 --frontend-port 5184 --llm-provider local --open-browser
+	$(PYTHON) $(ROOT)/scripts/run_app.py --web --backend-port 8000 --frontend-port 5184 --llm-provider auto --open-browser
 
 desktop-env:
 	@command -v node >/dev/null || (echo "Node.js is required" && exit 1)

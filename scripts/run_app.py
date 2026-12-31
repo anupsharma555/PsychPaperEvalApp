@@ -27,7 +27,7 @@ DOCKER_CLI_CANDIDATES = (
     "/opt/homebrew/bin/docker",
 )
 DEFAULT_LLM_PROVIDER = "local"
-LLM_PROVIDER_CHOICES = ("local", "openai", "env")
+LLM_PROVIDER_CHOICES = ("local", "auto", "openai")
 
 
 def _backend_env(
@@ -41,10 +41,10 @@ def _backend_env(
         raise ValueError(f"Unsupported LLM provider mode: {provider}")
 
     env["PAPER_EVAL_ROOT"] = str(ROOT)
-    if selected_provider == "env":
-        env.setdefault("LLM_PROVIDER", DEFAULT_LLM_PROVIDER)
-    else:
-        env["LLM_PROVIDER"] = selected_provider
+    env["LLM_PROVIDER"] = selected_provider
+    env["OPENAI_API_CALLS_ENABLED"] = "false" if selected_provider == "local" else "true"
+    env["PSYCHPAPER_OPENAI_API_KEY"] = ""
+    env["OPENAI_API_KEY"] = ""
     env.setdefault("PYTHONFAULTHANDLER", "1")
     return env
 
@@ -262,6 +262,13 @@ def _stop_grobid_on_exit_enabled() -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
+def _should_adopt_running_grobid_on_exit(name: str) -> bool:
+    # A generic GROBID service may be shared by unrelated applications.
+    value = os.environ.get("PAPER_EVAL_ADOPT_RUNNING_GROBID_ON_EXIT")
+    adopt = name == GROBID_CONTAINER_NAME if value is None else value.strip().lower() in {"1", "true", "yes", "on"}
+    return _stop_grobid_on_exit_enabled() and adopt
+
+
 def _grobid_host_port() -> str:
     parsed = urlparse(_grobid_url())
     if parsed.port:
@@ -430,8 +437,12 @@ def _start_grobid_container() -> str | None:
         if _docker_ready():
             existing_running = _find_adoptable_grobid_container(port, include_stopped=False)
             if existing_running:
-                _log_lifecycle("grobid_already_ready", {"container": existing_running, "url": _grobid_url()})
-                return None
+                adopted = _should_adopt_running_grobid_on_exit(existing_running)
+                _log_lifecycle(
+                    "grobid_already_ready",
+                    {"container": existing_running, "url": _grobid_url(), "adopted_on_exit": adopted},
+                )
+                return existing_running if adopted else None
         _log_lifecycle("grobid_already_ready_external", {"url": _grobid_url()})
         return None
 
@@ -444,7 +455,9 @@ def _start_grobid_container() -> str | None:
 
     existing_running = _find_adoptable_grobid_container(port, include_stopped=False)
     container_name = _find_adoptable_grobid_container(port, include_stopped=True)
-    owns_container = bool(container_name and container_name != existing_running)
+    owns_container = bool(
+        container_name and (container_name != existing_running or _should_adopt_running_grobid_on_exit(container_name))
+    )
     docker_start = _docker_args("start")
     docker_run = _docker_args("run")
     if not docker_start or not docker_run:
@@ -482,7 +495,10 @@ def _start_grobid_container() -> str | None:
     deadline = time.time() + 90
     while time.time() < deadline:
         if _http_ready(_grobid_health_url(), timeout_sec=2.0):
-            _log_lifecycle("grobid_ready", {"container": container_name, "url": _grobid_url()})
+            _log_lifecycle(
+                "grobid_ready",
+                {"container": container_name, "url": _grobid_url(), "adopted_on_exit": owns_container},
+            )
             return container_name if owns_container else None
         time.sleep(2.0)
 
@@ -562,10 +578,7 @@ def main() -> None:
         "--llm-provider",
         choices=LLM_PROVIDER_CHOICES,
         default=DEFAULT_LLM_PROVIDER,
-        help=(
-            "Backend provider mode. Defaults to local even if LLM_PROVIDER is inherited; "
-            "use openai or env to opt into API-backed inherited behavior."
-        ),
+        help="Use local models, require OpenAI, or use the project key when present (auto).",
     )
     args = parser.parse_args()
 
@@ -607,6 +620,28 @@ def main() -> None:
     frontend_proc: subprocess.Popen | None = None
     grobid_container_name: str | None = None
 
+    def shutdown(*_sig) -> None:
+        nonlocal grobid_container_name
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        _log_lifecycle("shutdown_requested", {"signal": str(_sig[0]) if _sig else "manual"})
+        for proc in procs:
+            if proc.poll() is None:
+                _terminate_process(proc.pid, _safe_getpgid(proc.pid))
+        _stop_grobid_container(grobid_container_name)
+        grobid_container_name = None
+        pid_path = _pid_file(backend_port)
+        if _read_pid_file(backend_port).get("launcher_pid") == os.getpid() and pid_path.exists():
+            pid_path.unlink()
+        _log_lifecycle("shutdown_completed", {})
+        if log_handle:
+            log_handle.close()
+        _release_launcher_lock(launcher_lock)
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
     reload_backend = args.reload_backend
 
     try:
@@ -628,7 +663,7 @@ def main() -> None:
             frontend_proc = subprocess.Popen(
                 frontend_cmd,
                 cwd=str(ROOT),
-                env=dict(os.environ),
+                env={k: v for k, v in os.environ.items() if "OPENAI" not in k.upper()},
                 stdout=log_handle,
                 stderr=log_handle,
                 start_new_session=True,
@@ -690,6 +725,7 @@ def main() -> None:
             print(f"Built web UI is not available at {backend_web_url}; run `npm --prefix desktop_ui run build`.")
 
     pid_payload = {
+        "launcher_pid": os.getpid(),
         "backend_pid": backend_proc.pid if backend_proc else None,
         "frontend_pid": frontend_proc.pid if frontend_proc else None,
         "backend_pgid": _safe_getpgid(backend_proc.pid if backend_proc else None),
@@ -702,26 +738,6 @@ def main() -> None:
     }
     _write_pid_file(pid_payload, backend_port)
     _log_lifecycle("startup_completed", pid_payload)
-
-    def shutdown(*_sig) -> None:
-        nonlocal grobid_container_name
-        _log_lifecycle("shutdown_requested", {"signal": str(_sig[0]) if _sig else "manual"})
-        for proc in procs:
-            if proc.poll() is None:
-                _terminate_process(proc.pid, _safe_getpgid(proc.pid))
-        _stop_grobid_container(grobid_container_name)
-        grobid_container_name = None
-        pid_path = _pid_file(backend_port)
-        if pid_path.exists():
-            pid_path.unlink()
-        _log_lifecycle("shutdown_completed", {})
-        if log_handle:
-            log_handle.close()
-        _release_launcher_lock(launcher_lock)
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, shutdown)
-    signal.signal(signal.SIGTERM, shutdown)
 
     try:
         while True:

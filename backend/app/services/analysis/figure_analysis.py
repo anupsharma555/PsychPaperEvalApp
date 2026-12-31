@@ -3,11 +3,17 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from app.core.config import settings
+from app.services.analysis import openai_usage
 from app.services.analysis.image_source import resolve_image_path
 from app.services.analysis.llm import chat_text_fast, chat_with_images
 from app.services.analysis.media_cleaning import clean_figure_caption, figure_downstream_text, usable_caption
@@ -83,6 +89,44 @@ def _compact_visual_evidence(text: str, *, max_chars: int) -> str:
     return window.rstrip(" ,;:") + "..."
 
 
+@dataclass(frozen=True)
+class _FigureRequest:
+    anchor: Any
+    caption: str
+    downstream_text: str
+    ocr_text: str | None
+    kind: str
+    prompt: str
+    image_path: str | None = None
+
+    def send(self) -> str | None:
+        try:
+            if self.image_path:
+                return chat_with_images(self.prompt, [self.image_path], system=FIGURE_ANALYSIS_SYSTEM)
+            return chat_text_fast(self.prompt, system=FIGURE_ANALYSIS_SYSTEM)
+        except OpenAIBudgetExceeded:
+            raise
+        except Exception:
+            return None  # Preserve the existing OCR and extractive fallback paths.
+
+
+def _figure_responses(
+    requests: Iterator[_FigureRequest], *, parallel: bool
+) -> Iterator[tuple[_FigureRequest, str | None]]:
+    if not parallel:
+        for request in requests:
+            yield request, request.send()
+        return
+
+    # Prepare images serially, including remote cache access and local OCR.
+    # One pair at a time prevents queued requests after a budget refusal.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="figure") as pool:
+        while batch := list(islice(requests, 2)):
+            futures = [pool.submit(copy_context().run, request.send) for request in batch]
+            responses = [future.result() for future in futures]
+            yield from zip(batch, responses)
+
+
 def analyze_figures(chunks: list[dict[str, Any]]) -> dict[str, Any]:
     max_figures = settings.analysis_max_figures
     max_prompt_chars = max_chars_for_ctx(settings.llm_n_ctx)
@@ -116,155 +160,107 @@ def analyze_figures(chunks: list[dict[str, Any]]) -> dict[str, Any]:
         cache_dir = Path(cache_tmp)
         remote_cache: dict[str, str] = {}
 
-        for chunk in chunks[:max_figures]:
-            diagnostics["chunks_considered"] += 1
-            anchor = chunk.get("anchor", "unknown")
-            meta = chunk.get("meta")
-            if not meta:
-                skipped["missing_meta"] += 1
-                continue
-            try:
-                meta_obj = json.loads(meta)
-            except Exception:
-                skipped["invalid_meta_json"] += 1
-                continue
-            document_source_url = str(chunk.get("document_source_url") or "").strip()
-            if document_source_url:
-                meta_obj.setdefault("document_source_url", document_source_url)
-
-            caption = clean_figure_caption(meta_obj.get("caption"))
-            ocr_text = meta_obj.get("ocr_text")
-            downstream_text, downstream_source = figure_downstream_text(caption=caption, ocr_text=ocr_text)
-            if _is_page_raster_fallback(meta_obj):
-                skipped["page_raster_fallback"] += 1
-                continue
-            if settings.analysis_local_evidence_first_active:
-                _record_downstream_source(diagnostics, anchor, downstream_source)
-                caption_first = _use_local_caption_first(caption)
-                fallback_packet = _extractive_figure_packet(
-                    anchor=anchor,
-                    caption=caption,
-                    downstream_text=downstream_text,
-                    ocr_text=ocr_text,
-                    reason="local_caption_first_skipped_vision" if caption_first else "local_evidence_first",
-                    index=diagnostics["extractive_fallback_packets"] + 1,
-                )
-                if fallback_packet:
-                    flags = fallback_packet.setdefault("quality_flags", [])
-                    if isinstance(flags, list) and "local_evidence_first" not in flags:
-                        flags.append("local_evidence_first")
-                    raw_packets.append(fallback_packet)
-                    diagnostics["extractive_fallback_packets"] += 1
-                    diagnostics["local_evidence_first_packets"] += 1
-                    if caption_first:
-                        diagnostics["caption_first_skipped_vision"] += 1
-                        diagnostics["caption_first_skip_anchors"].append(str(anchor))
-                else:
-                    skipped["local_evidence_first_no_usable_text"] += 1
-                continue
-            image_path, source_kind, skip_reason = resolve_image_path(meta_obj, cache_dir, remote_cache)
-            if image_path and source_kind:
-                source_counts[source_kind] += 1
-            if not image_path:
-                _record_downstream_source(diagnostics, anchor, downstream_source)
-                skipped[skip_reason or "missing_image_source"] += 1
-                if caption and not _is_generic_caption(caption):
-                    diagnostics["caption_only_calls"] += 1
-                    caption_prompt = _figure_prompt_text(
-                        "Image input is unavailable, but a figure legend/caption was extracted. "
-                        "Use only this caption to summarize what the figure contributes. "
-                        "Do not repeat OCR artifacts, page headers, URLs, or malformed tokens. "
-                        "Write a concise, figure-specific result or quality note. Preserve panel labels, "
-                        "legend-defined groups, medication/intervention names, doses, biomarkers, assays, "
-                        "model systems, effect directions, and statistics when stated.",
-                        anchor=anchor,
-                        caption=caption,
-                        max_chars=max_prompt_chars,
-                    )
-                    diagnostics["prompt_chars"].append(len(caption_prompt))
-                    try:
-                        response = chat_text_fast(caption_prompt, system=FIGURE_ANALYSIS_SYSTEM)
-                        diagnostics["caption_only_success"] += 1
-                    except Exception as exc:
-                        if isinstance(exc, OpenAIBudgetExceeded):
-                            raise
-                        fallback_packet = _extractive_figure_packet(
-                            anchor=anchor,
-                            caption=caption,
-                            downstream_text=downstream_text,
-                            ocr_text=ocr_text,
-                            reason="caption_llm_failed",
-                            index=diagnostics["extractive_fallback_packets"] + 1,
-                        )
-                        if fallback_packet:
-                            raw_packets.append(fallback_packet)
-                            diagnostics["extractive_fallback_packets"] += 1
-                        continue
-                elif not ocr_text:
+        def prepare_requests() -> Iterator[_FigureRequest]:
+            for chunk in chunks[:max_figures]:
+                diagnostics["chunks_considered"] += 1
+                anchor = chunk.get("anchor", "unknown")
+                meta = chunk.get("meta")
+                if not meta:
+                    skipped["missing_meta"] += 1
                     continue
-                else:
-                    diagnostics["ocr_fallback_calls"] += 1
-                    ocr_prompt = _figure_prompt_text(
-                        "Image input is unavailable. Use only OCR text and caption to infer figure content. "
-                        "Ignore page headers, URLs, malformed tokens, and obvious OCR artifacts. "
-                        "Preserve legend-defined groups, medication/intervention names, doses, biomarkers, "
-                        "assays, model systems, effect directions, and statistics when stated.",
-                        anchor=anchor,
-                        downstream_text=downstream_text,
-                        max_chars=max_prompt_chars,
-                    )
-                    diagnostics["prompt_chars"].append(len(ocr_prompt))
-                    try:
-                        response = chat_text_fast(ocr_prompt, system=FIGURE_ANALYSIS_SYSTEM)
-                        diagnostics["ocr_fallback_success"] += 1
-                    except Exception as exc:
-                        if isinstance(exc, OpenAIBudgetExceeded):
-                            raise
-                        fallback_packet = _extractive_figure_packet(
-                            anchor=anchor,
-                            caption=caption,
-                            downstream_text=downstream_text,
-                            ocr_text=ocr_text,
-                            reason="ocr_llm_failed",
-                            index=diagnostics["extractive_fallback_packets"] + 1,
-                        )
-                        if fallback_packet:
-                            raw_packets.append(fallback_packet)
-                            diagnostics["extractive_fallback_packets"] += 1
-                        continue
-            else:
-                if _use_local_caption_first(caption):
+                try:
+                    meta_obj = json.loads(meta)
+                except Exception:
+                    skipped["invalid_meta_json"] += 1
+                    continue
+                document_source_url = str(chunk.get("document_source_url") or "").strip()
+                if document_source_url:
+                    meta_obj.setdefault("document_source_url", document_source_url)
+
+                caption = clean_figure_caption(meta_obj.get("caption"))
+                ocr_text = meta_obj.get("ocr_text")
+                downstream_text, downstream_source = figure_downstream_text(caption=caption, ocr_text=ocr_text)
+                if _is_page_raster_fallback(meta_obj):
+                    skipped["page_raster_fallback"] += 1
+                    continue
+                if settings.analysis_local_evidence_first_active:
                     _record_downstream_source(diagnostics, anchor, downstream_source)
+                    caption_first = _use_local_caption_first(caption)
                     fallback_packet = _extractive_figure_packet(
                         anchor=anchor,
                         caption=caption,
                         downstream_text=downstream_text,
                         ocr_text=ocr_text,
-                        reason="local_caption_first_skipped_vision",
+                        reason="local_caption_first_skipped_vision" if caption_first else "local_evidence_first",
                         index=diagnostics["extractive_fallback_packets"] + 1,
                     )
                     if fallback_packet:
+                        flags = fallback_packet.setdefault("quality_flags", [])
+                        if isinstance(flags, list) and "local_evidence_first" not in flags:
+                            flags.append("local_evidence_first")
                         raw_packets.append(fallback_packet)
                         diagnostics["extractive_fallback_packets"] += 1
-                        diagnostics["caption_first_skipped_vision"] += 1
-                        diagnostics["caption_first_skip_anchors"].append(str(anchor))
+                        diagnostics["local_evidence_first_packets"] += 1
+                        if caption_first:
+                            diagnostics["caption_first_skipped_vision"] += 1
+                            diagnostics["caption_first_skip_anchors"].append(str(anchor))
+                    else:
+                        skipped["local_evidence_first_no_usable_text"] += 1
+                    continue
+                image_path, source_kind, skip_reason = resolve_image_path(meta_obj, cache_dir, remote_cache)
+                if image_path and source_kind:
+                    source_counts[source_kind] += 1
+                if not image_path:
+                    _record_downstream_source(diagnostics, anchor, downstream_source)
+                    skipped[skip_reason or "missing_image_source"] += 1
+                    if caption and not _is_generic_caption(caption):
+                        caption_prompt = _figure_prompt_text(
+                            "Image input is unavailable, but a figure legend/caption was extracted. "
+                            "Use only this caption to summarize what the figure contributes. "
+                            "Do not repeat OCR artifacts, page headers, URLs, or malformed tokens. "
+                            "Write a concise, figure-specific result or quality note. Preserve panel labels, "
+                            "legend-defined groups, medication/intervention names, doses, biomarkers, assays, "
+                            "model systems, effect directions, and statistics when stated.",
+                            anchor=anchor,
+                            caption=caption,
+                            max_chars=max_prompt_chars,
+                        )
+                        yield _FigureRequest(anchor, caption, downstream_text, ocr_text, "caption_only", caption_prompt)
+                    elif not ocr_text:
                         continue
+                    else:
+                        ocr_prompt = _figure_prompt_text(
+                            "Image input is unavailable. Use only OCR text and caption to infer figure content. "
+                            "Ignore page headers, URLs, malformed tokens, and obvious OCR artifacts. "
+                            "Preserve legend-defined groups, medication/intervention names, doses, biomarkers, "
+                            "assays, model systems, effect directions, and statistics when stated.",
+                            anchor=anchor,
+                            downstream_text=downstream_text,
+                            max_chars=max_prompt_chars,
+                        )
+                        yield _FigureRequest(anchor, caption, downstream_text, ocr_text, "ocr_fallback", ocr_prompt)
+                else:
+                    if _use_local_caption_first(caption):
+                        _record_downstream_source(diagnostics, anchor, downstream_source)
+                        fallback_packet = _extractive_figure_packet(
+                            anchor=anchor,
+                            caption=caption,
+                            downstream_text=downstream_text,
+                            ocr_text=ocr_text,
+                            reason="local_caption_first_skipped_vision",
+                            index=diagnostics["extractive_fallback_packets"] + 1,
+                        )
+                        if fallback_packet:
+                            raw_packets.append(fallback_packet)
+                            diagnostics["extractive_fallback_packets"] += 1
+                            diagnostics["caption_first_skipped_vision"] += 1
+                            diagnostics["caption_first_skip_anchors"].append(str(anchor))
+                            continue
 
-                prompt = _figure_prompt_text(
-                    "Analyze this figure. Extract key quantitative or qualitative results. "
-                    "Check if axes/legends are clear and if the caption matches the visual content. "
-                    "Ignore page headers, URLs, malformed tokens, and obvious OCR artifacts. "
-                    "Preserve panel labels, legend-defined groups, medication/intervention names, doses, "
-                    "biomarkers, assays, model systems, effect directions, and statistics when stated.",
-                    anchor=anchor,
-                    caption=caption or "N/A",
-                    max_chars=max_prompt_chars,
-                )
-                if not ocr_text and image_path:
-                    ocr_text = _safe_ocr_text(image_path)
-                    downstream_text, downstream_source = figure_downstream_text(caption=caption, ocr_text=ocr_text)
-                _record_downstream_source(diagnostics, anchor, downstream_source)
-                if downstream_text and downstream_source != "caption":
+                    if not ocr_text and image_path:
+                        ocr_text = _safe_ocr_text(image_path)
+                        downstream_text, downstream_source = figure_downstream_text(caption=caption, ocr_text=ocr_text)
+                    _record_downstream_source(diagnostics, anchor, downstream_source)
                     prompt = _figure_prompt_text(
                         "Analyze this figure. Extract key quantitative or qualitative results. "
                         "Check if axes/legends are clear and if the caption matches the visual content. "
@@ -273,63 +269,61 @@ def analyze_figures(chunks: list[dict[str, Any]]) -> dict[str, Any]:
                         "biomarkers, assays, model systems, effect directions, and statistics when stated.",
                         anchor=anchor,
                         caption=caption or "N/A",
-                        downstream_text=downstream_text,
+                        downstream_text=downstream_text if downstream_source != "caption" else "",
                         max_chars=max_prompt_chars,
                     )
-                diagnostics["prompt_chars"].append(len(prompt))
+                    yield _FigureRequest(anchor, caption, downstream_text, ocr_text, "vision", prompt, image_path)
 
-                diagnostics["vision_calls"] += 1
-                try:
-                    response = chat_with_images(prompt, [image_path], system=FIGURE_ANALYSIS_SYSTEM)
-                    diagnostics["vision_success"] += 1
-                except Exception as exc:
-                    if isinstance(exc, OpenAIBudgetExceeded):
-                        raise
-                    diagnostics["vision_failures"] += 1
-                    if not ocr_text and image_path:
-                        ocr_text = _safe_ocr_text(image_path)
-                        downstream_text, downstream_source = figure_downstream_text(caption=caption, ocr_text=ocr_text)
-                    if ocr_text:
-                        diagnostics["ocr_fallback_calls"] += 1
-                        ocr_prompt = _figure_prompt_text(
-                            "Image analysis failed. Use only the OCR text and caption to infer the figure content. "
-                            "Ignore page headers, URLs, malformed tokens, and obvious OCR artifacts.",
-                            anchor=anchor,
-                            downstream_text=downstream_text or ocr_text,
-                            max_chars=max_prompt_chars,
-                        )
-                        diagnostics["prompt_chars"].append(len(ocr_prompt))
-                        try:
-                            response = chat_text_fast(ocr_prompt, system=FIGURE_ANALYSIS_SYSTEM)
-                            diagnostics["ocr_fallback_success"] += 1
-                        except Exception as fallback_exc:
-                            if isinstance(fallback_exc, OpenAIBudgetExceeded):
-                                raise
-                            fallback_packet = _extractive_figure_packet(
-                                anchor=anchor,
-                                caption=caption,
-                                downstream_text=downstream_text,
-                                ocr_text=ocr_text,
-                                reason="vision_and_ocr_llm_failed",
-                                index=diagnostics["extractive_fallback_packets"] + 1,
-                            )
-                            if fallback_packet:
-                                raw_packets.append(fallback_packet)
-                                diagnostics["extractive_fallback_packets"] += 1
-                            continue
-                    else:
-                        fallback_packet = _extractive_figure_packet(
-                            anchor=anchor,
-                            caption=caption,
-                            downstream_text=downstream_text,
-                            ocr_text=ocr_text,
-                            reason="vision_llm_failed",
-                            index=diagnostics["extractive_fallback_packets"] + 1,
-                        )
-                        if fallback_packet:
-                            raw_packets.append(fallback_packet)
-                            diagnostics["extractive_fallback_packets"] += 1
-                        continue
+        # Preserve single-call budget checks where the ledger has no file locking.
+        parallel = (
+            settings.llm_provider_normalized == "openai"
+            and openai_usage.fcntl is not None
+            and min(len(chunks), max_figures) > 1
+        )
+        for request, response in _figure_responses(prepare_requests(), parallel=parallel):
+            anchor, caption = request.anchor, request.caption
+            downstream_text, ocr_text = request.downstream_text, request.ocr_text
+            diagnostics["prompt_chars"].append(len(request.prompt))
+            diagnostics[f"{request.kind}_calls"] += 1
+            if response is not None:
+                diagnostics[f"{request.kind}_success"] += 1
+            elif request.kind == "vision":
+                diagnostics["vision_failures"] += 1
+                if not ocr_text and settings.llm_provider_normalized != "openai":
+                    ocr_text = _safe_ocr_text(request.image_path)
+                    downstream_text, _ = figure_downstream_text(caption=caption, ocr_text=ocr_text)
+                if ocr_text:
+                    diagnostics["ocr_fallback_calls"] += 1
+                    ocr_prompt = _figure_prompt_text(
+                        "Image analysis failed. Use only the OCR text and caption to infer the figure content. "
+                        "Ignore page headers, URLs, malformed tokens, and obvious OCR artifacts.",
+                        anchor=anchor,
+                        downstream_text=downstream_text or ocr_text,
+                        max_chars=max_prompt_chars,
+                    )
+                    diagnostics["prompt_chars"].append(len(ocr_prompt))
+                    fallback = _FigureRequest(anchor, caption, downstream_text, ocr_text, "ocr_fallback", ocr_prompt)
+                    response = fallback.send()
+                    if response is not None:
+                        diagnostics["ocr_fallback_success"] += 1
+            if response is None:
+                reason = {
+                    "caption_only": "caption_llm_failed",
+                    "ocr_fallback": "ocr_llm_failed",
+                    "vision": "vision_and_ocr_llm_failed" if ocr_text else "vision_llm_failed",
+                }[request.kind]
+                fallback_packet = _extractive_figure_packet(
+                    anchor=anchor,
+                    caption=caption,
+                    downstream_text=downstream_text,
+                    ocr_text=ocr_text,
+                    reason=reason,
+                    index=diagnostics["extractive_fallback_packets"] + 1,
+                )
+                if fallback_packet:
+                    raw_packets.append(fallback_packet)
+                    diagnostics["extractive_fallback_packets"] += 1
+                continue
 
             data = _normalize_llm_payload(extract_json(response))
             if not data["evidence_packets"] and not data["findings"] and not data["results"]:

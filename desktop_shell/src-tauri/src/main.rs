@@ -71,7 +71,7 @@ impl DesktopState {
 
         let backend_python_path = resolve_backend_python(&root).display().to_string();
         let backend_command_fingerprint = fingerprint(&format!(
-            "{} scripts/run_app.py --api-only --force --backend-port {} --llm-provider local",
+            "{} scripts/run_app.py --api-only --backend-port {} --llm-provider auto",
             backend_python_path, BACKEND_PORT
         ));
 
@@ -158,40 +158,6 @@ impl DesktopState {
         let _ = fs::write(self.runtime_snapshot_path(), payload);
     }
 
-    fn cleanup_stale_marker(&self) {
-        let marker_path = self.marker_path();
-        if !marker_path.exists() {
-            return;
-        }
-
-        let marker = fs::read_to_string(&marker_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<SidecarMarker>(&raw).ok());
-
-        let Some(marker) = marker else {
-            let _ = fs::remove_file(marker_path);
-            return;
-        };
-
-        if !pid_alive(marker.pid) {
-            let _ = fs::remove_file(self.marker_path());
-            return;
-        }
-
-        if marker.cmd_fingerprint != self.backend_command_fingerprint {
-            self.append_log("Stale marker skipped: command fingerprint mismatch.");
-            let _ = fs::remove_file(self.marker_path());
-            return;
-        }
-
-        self.append_log(&format!(
-            "Killing stale backend process group for pid {}",
-            marker.pid
-        ));
-        terminate_process_group(marker.pid as i32);
-        let _ = fs::remove_file(self.marker_path());
-    }
-
     fn write_marker(&self, pid: u32) {
         let payload = SidecarMarker {
             pid,
@@ -202,37 +168,7 @@ impl DesktopState {
         let _ = fs::write(self.marker_path(), serialized);
     }
 
-    fn start_backend(&mut self) -> Result<(), String> {
-        if let Some(child) = self.backend_child.as_mut() {
-            if child.try_wait().map_err(|err| err.to_string())?.is_none() {
-                self.startup_state = "backend_ready".to_string();
-                self.last_start_error = None;
-                self.write_runtime_snapshot();
-                return Ok(());
-            }
-        }
-
-        self.cleanup_stale_marker();
-
-        self.startup_state = "backend_starting".to_string();
-        self.last_start_error = None;
-        self.write_runtime_snapshot();
-
-        if wait_for_backend_ready(&self.api_base, 1) {
-            self.append_log(
-                "Existing backend detected on port 8000; requesting shutdown before launch.",
-            );
-            self.log_lifecycle(
-                "desktop_backend_preexisting_detected",
-                json!({"api_base": self.api_base.clone()}),
-            );
-            let _ = Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .and_then(|client| client.post(format!("{}/stop", self.api_base)).send());
-            let _ = wait_for_backend_down(&self.api_base, 12);
-        }
-
+    fn spawn_backend(&mut self) -> Result<u32, String> {
         let backend_log_path = self.backend_log_path();
         let mut backend_log = OpenOptions::new()
             .create(true)
@@ -246,13 +182,13 @@ impl DesktopState {
         cmd.current_dir(&self.root)
             .arg("scripts/run_app.py")
             .arg("--api-only")
-            .arg("--force")
             .arg("--backend-port")
             .arg(BACKEND_PORT.to_string())
             .arg("--llm-provider")
-            .arg("local")
+            .arg("auto")
             .env("PAPER_EVAL_ROOT", &self.root)
-            .env("LLM_PROVIDER", "local")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("PSYCHPAPER_OPENAI_API_KEY")
             .env("PAPER_EVAL_MANAGE_GROBID", "true")
             .env("PAPER_EVAL_STOP_GROBID_ON_EXIT", "true")
             .stdout(Stdio::from(backend_log.try_clone().map_err(|err| {
@@ -280,62 +216,24 @@ impl DesktopState {
             json!({"pid": pid, "api_base": self.api_base.clone()}),
         );
 
-        if !wait_for_backend_ready(&self.api_base, STARTUP_TIMEOUT_SEC) {
-            self.last_start_error = Some("Backend readiness timed out".to_string());
-            self.startup_state = "degraded".to_string();
-            self.append_log("Backend readiness timed out.");
-            self.stop_backend();
-            self.write_runtime_snapshot();
-            return Err("Backend readiness timed out".to_string());
-        }
-
-        if let Some(child) = self.backend_child.as_mut() {
-            if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
-                self.last_start_error = Some(format!(
-                    "Spawned backend process exited early with status {status}; an external backend likely occupied port 8000."
-                ));
-                self.startup_state = "degraded".to_string();
-                self.append_log(
-                    "Spawned backend exited early after readiness check; startup likely attached to pre-existing external backend.",
-                );
-                self.write_runtime_snapshot();
-                return Err(
-                    "Backend launch was hijacked by a pre-existing server on port 8000. Stop old backend and relaunch."
-                        .to_string(),
-                );
-            }
-        }
-
-        self.startup_state = "backend_ready".to_string();
-        self.last_start_error = None;
-        self.append_log("Backend is ready.");
-        self.log_lifecycle("desktop_backend_ready", json!({"pid": pid}));
-        self.write_runtime_snapshot();
-
-        let _ = trigger_processing_recover(&self.api_base);
-
-        Ok(())
+        Ok(pid)
     }
 
     fn stop_backend(&mut self) {
         self.startup_state = "stopping".to_string();
         self.write_runtime_snapshot();
 
-        let _ = Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .and_then(|client| client.post(format!("{}/stop", self.api_base)).send());
-
+        // A Web or API launcher may be serving this window. Only signal our own child.
         if let Some(mut child) = self.backend_child.take() {
-            let pid = child.id() as i32;
-            terminate_process_group(pid);
-            let _ = child.wait();
+            let pid = child.id();
+            if matches!(child.try_wait(), Ok(None)) {
+                terminate_launcher(&mut child);
+            }
+            let _ = fs::remove_file(self.marker_path());
             self.log_lifecycle("desktop_backend_stopped", json!({"pid": pid}));
         }
-
         self.backend_started_at = None;
         self.startup_state = "stopped".to_string();
-        let _ = fs::remove_file(self.marker_path());
         self.write_runtime_snapshot();
     }
 }
@@ -349,13 +247,10 @@ fn runtime_info(state: State<'_, SharedState>) -> Result<RuntimeInfo, String> {
 }
 
 #[tauri::command]
-fn restart_backend(state: State<'_, SharedState>) -> Result<RuntimeInfo, String> {
-    let mut guard = state
-        .lock()
-        .map_err(|_| "Failed to lock desktop state".to_string())?;
-    guard.stop_backend();
-    guard.start_backend()?;
-    Ok(guard.runtime_info())
+async fn restart_backend(app: tauri::AppHandle) -> Result<RuntimeInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || start_backend(&app.state::<SharedState>(), true))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -458,79 +353,179 @@ fn resolve_backend_python(root: &Path) -> PathBuf {
     PathBuf::from("/usr/bin/python3")
 }
 
-fn wait_for_backend_ready(api_base: &str, timeout_sec: u64) -> bool {
-    let client = match Client::builder().timeout(Duration::from_secs(1)).build() {
-        Ok(client) => client,
-        Err(_) => return false,
-    };
+fn is_papereval(status: &serde_json::Value, root: &Path) -> bool {
+    status["backend_ready"] == true
+        && status["processing"].is_object()
+        && matches!(status["provider"].as_str(), Some("local" | "openai"))
+        && status["runtime_build"]["source_root"]
+            .as_str()
+            .map(Path::new)
+            == Some(root)
+}
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec);
-    while Instant::now() < deadline {
-        if let Ok(resp) = client.get(format!("{api_base}/status")).send() {
-            if resp.status().is_success() {
-                return true;
+fn existing_backend(api_base: &str, root: &Path) -> Result<bool, String> {
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|err| err.to_string())?;
+    match client.get(format!("{api_base}/status")).send() {
+        Err(err) if err.is_connect() => Ok(false),
+        Ok(resp) if resp.status().is_success() => {
+            let status = resp.json::<serde_json::Value>().unwrap_or_default();
+            if is_papereval(&status, root) {
+                Ok(true)
+            } else {
+                Err(
+                    "Port 8000 belongs to another service or checkout. Free the port and retry."
+                        .into(),
+                )
             }
         }
-        std::thread::sleep(Duration::from_millis(350));
+        _ => Err("Port 8000 is busy. Check the existing server and retry.".into()),
     }
-    false
 }
 
-fn wait_for_backend_down(api_base: &str, timeout_sec: u64) -> bool {
-    let client = match Client::builder().timeout(Duration::from_secs(1)).build() {
-        Ok(client) => client,
-        Err(_) => return false,
+fn start_backend(state: &SharedState, restart: bool) -> Result<RuntimeInfo, String> {
+    let lock = || {
+        state
+            .lock()
+            .map_err(|_| "Desktop state unavailable".to_string())
+    };
+    let (api_base, root) = {
+        let mut guard = lock()?;
+        if guard.startup_state == "stopped" || guard.startup_state == "backend_starting" {
+            return Err("Desktop is closing or already connecting.".into());
+        }
+        if restart {
+            guard.stop_backend();
+        }
+        guard.startup_state = "backend_starting".into();
+        guard.last_start_error = None;
+        guard.write_runtime_snapshot();
+        (guard.api_base.clone(), guard.root.clone())
     };
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec);
-    while Instant::now() < deadline {
-        match client.get(format!("{api_base}/status")).send() {
-            Ok(resp) if resp.status().is_success() => {
-                std::thread::sleep(Duration::from_millis(300));
+    // Neither the main event loop nor the runtime_info lock waits for Docker or Python.
+    let started = Instant::now();
+    let result = connect_backend(state, || existing_backend(&api_base, &root));
+    let mut guard = lock()?;
+    if guard.startup_state == "stopped" {
+        return Err("Desktop closed.".into());
+    }
+    match result {
+        Ok(owned) => {
+            guard.startup_state = if owned {
+                "backend_ready"
+            } else {
+                "backend_attached"
             }
-            _ => return true,
+            .into();
+            guard.log_lifecycle(
+                "desktop_backend_ready",
+                json!({
+                    "owned": owned,
+                    "pid": guard.backend_child.as_ref().map(Child::id),
+                    "elapsed_ms": started.elapsed().as_millis()
+                }),
+            );
+            guard.write_runtime_snapshot();
+            // JobRunner already recovers stale jobs before accepting work. Repeating
+            // recovery here can interrupt jobs claimed while the window was loading.
+            Ok(guard.runtime_info())
+        }
+        Err(err) => {
+            guard.stop_backend();
+            guard.last_start_error = Some(err.clone());
+            guard.startup_state = "degraded".into();
+            guard.append_log(&format!("Backend startup failed: {err}"));
+            guard.write_runtime_snapshot();
+            Err(err)
         }
     }
-    false
 }
 
-fn trigger_processing_recover(api_base: &str) -> bool {
-    let client = match Client::builder().timeout(Duration::from_secs(4)).build() {
-        Ok(client) => client,
-        Err(_) => return false,
+fn connect_backend(
+    state: &SharedState,
+    mut probe: impl FnMut() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if probe()? {
+        return Ok(false);
+    }
+    let lock = || {
+        state
+            .lock()
+            .map_err(|_| "Desktop state unavailable".to_string())
     };
-
-    match client.post(format!("{api_base}/processing/recover")).send() {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
+    let (pid, ready_file) = {
+        let mut guard = lock()?;
+        if guard.startup_state == "stopped" {
+            return Err("Desktop closed.".into());
+        }
+        let path = guard.run_dir.join(format!("pids.{BACKEND_PORT}.json"));
+        (guard.spawn_backend()?, path)
+    };
+    // run_app.py atomically writes this receipt only after its own HTTP readiness check.
+    let deadline = Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SEC);
+    while Instant::now() < deadline {
+        let exit = lock()?
+            .backend_child
+            .as_mut()
+            .ok_or("Desktop closed.")?
+            .try_wait()
+            .map_err(|err| err.to_string())?;
+        if let Some(status) = exit {
+            if !status.success() {
+                return Err(format!(
+                    "Launcher exited ({status}). Check Open Logs and retry."
+                ));
+            }
+            // run_app.py exits successfully if another launcher holds the port
+            // lock. Its server may still be starting. Never claim its receipt.
+            {
+                let mut guard = lock()?;
+                guard.backend_child = None;
+                guard.backend_started_at = None;
+                let _ = fs::remove_file(guard.marker_path());
+            }
+            while Instant::now() < deadline {
+                if lock()?.startup_state == "stopped" {
+                    return Err("Desktop closed.".into());
+                }
+                if probe()? {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            break;
+        }
+        if let Ok(bytes) = fs::read(&ready_file) {
+            let record = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+            if record["launcher_pid"] == pid && record["backend_port"] == BACKEND_PORT {
+                return Ok(true);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
     }
+    Err("Backend readiness timed out. Check Open Logs and retry.".into())
 }
 
-fn pid_alive(pid: u32) -> bool {
+fn terminate_launcher(child: &mut Child) {
     #[cfg(target_family = "unix")]
     unsafe {
-        libc::kill(pid as i32, 0) == 0
+        libc::kill(child.id() as i32, libc::SIGTERM);
     }
-
-    #[cfg(not(target_family = "unix"))]
-    {
-        let _ = pid;
-        true
+    // Give the launcher time to release its backend and managed GROBID container.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn terminate_process_group(pid: i32) {
-    #[cfg(target_family = "unix")]
-    unsafe {
-        libc::killpg(pid, libc::SIGTERM);
-        std::thread::sleep(Duration::from_millis(600));
-        libc::killpg(pid, libc::SIGKILL);
-    }
-
-    #[cfg(not(target_family = "unix"))]
-    {
-        let _ = pid;
-    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn fingerprint(value: &str) -> String {
@@ -576,20 +571,6 @@ fn main() {
                 let _ = window.show();
                 let _ = window.set_focus();
             }
-
-            let state = app.state::<SharedState>();
-            if let Ok(mut guard) = state.lock() {
-                guard.append_log("Secondary launch detected, focusing existing window.");
-                guard.log_lifecycle("desktop_shell_secondary_launch", json!({}));
-                if let Err(err) = guard.start_backend() {
-                    guard.last_start_error = Some(err.clone());
-                    guard.startup_state = "degraded".to_string();
-                    guard.append_log(&format!(
-                        "Backend readiness check on secondary launch failed: {err}"
-                    ));
-                }
-                guard.write_runtime_snapshot();
-            };
         }))
         .manage(Mutex::new(state))
         .invoke_handler(tauri::generate_handler![
@@ -599,20 +580,17 @@ fn main() {
             export_diagnostics
         ])
         .setup(|app| {
-            let state = app.state::<SharedState>();
-            if let Ok(mut guard) = state.lock() {
-                guard.append_log("Starting PaperEval Desktop shell.");
-                guard.log_lifecycle(
-                    "desktop_shell_startup",
-                    json!({"api_base": guard.api_base.clone()}),
-                );
-                if let Err(err) = guard.start_backend() {
-                    guard.last_start_error = Some(err.clone());
-                    guard.startup_state = "degraded".to_string();
-                    guard.append_log(&format!("Backend startup failed: {err}"));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let state = handle.state::<SharedState>();
+                if let Ok(guard) = state.lock() {
+                    guard.log_lifecycle(
+                        "desktop_shell_startup",
+                        json!({"api_base": guard.api_base}),
+                    );
                 }
-                guard.write_runtime_snapshot();
-            }
+                let _ = start_backend(&state, false);
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -657,4 +635,165 @@ fn show_alert(title: &str, message: &str) {
         message.replace('"', "'")
     );
     let _ = Command::new("osascript").arg("-e").arg(script).status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    fn test_state(root: &Path, api_base: String) -> SharedState {
+        Mutex::new(DesktopState {
+            root: root.to_path_buf(),
+            logs_dir: root.to_path_buf(),
+            run_dir: root.to_path_buf(),
+            api_base,
+            startup_state: "booting".into(),
+            last_start_error: None,
+            ui_python_path: String::new(),
+            backend_python_path: "/bin/sh".into(),
+            backend_command_fingerprint: String::new(),
+            backend_started_at: None,
+            backend_child: None,
+        })
+    }
+
+    #[test]
+    fn startup_ignores_stale_readiness_and_close_signals_the_owned_launcher() {
+        let root = std::env::temp_dir().join(format!("papereval-start-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("scripts")).unwrap();
+        // A simulated launcher writes the same port-scoped receipt as run_app.py.
+        fs::write(
+            root.join("scripts/run_app.py"),
+            r#"
+trap 'touch closed; exit 0' TERM
+sleep 0.25
+printf '{"launcher_pid":%s,"backend_port":8000}' "$$" > pids.8000.json
+while true; do sleep 0.05; done
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("pids.8000.json"),
+            r#"{"launcher_pid":0,"backend_port":8000}"#,
+        )
+        .unwrap();
+        let state = test_state(&root, "http://127.0.0.1:0/api".into());
+        let started = Instant::now();
+        let info = start_backend(&state, false).unwrap();
+        eprintln!("Managed launcher readiness took {:?}", started.elapsed());
+        assert_eq!(info.startup_state, "backend_ready");
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(info.backend_pid.is_some());
+        state.lock().unwrap().stop_backend();
+        assert!(root.join("closed").exists());
+        assert!(!root.join("desktop_sidecar.json").exists());
+        for file in [
+            "closed",
+            "scripts/run_app.py",
+            "pids.8000.json",
+            "backend_desktop.log",
+            "lifecycle_events.jsonl",
+            "desktop_runtime.json",
+        ] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        fs::remove_dir(root.join("scripts")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn contended_start_waits_for_verified_attachment_but_launcher_errors_fail_fast() {
+        let root = std::env::temp_dir().join(format!("papereval-contended-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("scripts")).unwrap();
+        let script = root.join("scripts/run_app.py");
+        // test_state uses /bin/sh, and the injected probe never touches a port.
+        fs::write(&script, "exit 0\n").unwrap();
+        let state = test_state(&root, String::new());
+        let mut checks = [false, false, true].into_iter();
+        let owned = connect_backend(&state, || Ok(checks.next().unwrap())).unwrap();
+        assert!(!owned);
+        assert!(checks.next().is_none());
+        assert!(state.lock().unwrap().backend_child.is_none());
+        assert!(!root.join("desktop_sidecar.json").exists());
+
+        fs::write(&script, "exit 1\n").unwrap();
+        let mut initial_check = Some(false);
+        let err = connect_backend(&state, || Ok(initial_check.take().unwrap())).unwrap_err();
+        assert!(err.contains("Launcher exited"));
+        state.lock().unwrap().stop_backend();
+        for file in [
+            "scripts/run_app.py",
+            "backend_desktop.log",
+            "lifecycle_events.jsonl",
+            "desktop_runtime.json",
+        ] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        fs::remove_dir(root.join("scripts")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn attachment_requires_this_checkout_and_recognized_provider() {
+        let root = Path::new("/example");
+        let mut status = json!({
+            "runtime_build": {"source_root": "/example"},
+            "backend_ready": true, "processing": {}, "provider": "local"
+        });
+        assert!(is_papereval(&status, root));
+        assert!(!is_papereval(&status, Path::new("/elsewhere")));
+        status["provider"] = json!("openai");
+        assert!(is_papereval(&status, root));
+        status["provider"] = json!("unknown");
+        assert!(!is_papereval(&status, root));
+        assert!(!is_papereval(&json!({"backend_ready": true}), root));
+    }
+
+    #[test]
+    fn attaching_and_closing_never_stops_an_existing_server() {
+        let root = std::env::temp_dir().join(format!("papereval-attach-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}/api", listener.local_addr().unwrap());
+        let status = json!({
+            "runtime_build": {"source_root": root},
+            "backend_ready": true, "processing": {"running": true}, "provider": "local"
+        })
+        .to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            stream.read(&mut buf).unwrap();
+            assert!(buf.starts_with(b"GET /api/status "));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status.len(),
+                status
+            )
+            .unwrap();
+            listener
+        });
+        let state = test_state(&root, api_base);
+        let started = Instant::now();
+        let info = start_backend(&state, false).unwrap();
+        eprintln!("Loopback attachment took {:?}", started.elapsed());
+        assert_eq!(info.startup_state, "backend_attached");
+        assert_eq!(info.backend_pid, None);
+        state.lock().unwrap().stop_backend();
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        for file in ["lifecycle_events.jsonl", "desktop_runtime.json"] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
 }

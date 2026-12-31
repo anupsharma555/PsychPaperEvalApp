@@ -18,6 +18,9 @@ jobs:
       ANALYSIS_NONTEXT_LLM_ENABLED: "false"
       ANALYSIS_TEXT_LLM_ENABLED: "false"
       LLM_PROVIDER: local
+      OPENAI_API_CALLS_ENABLED: "false"
+      OPENAI_API_KEY: ""
+      PSYCHPAPER_OPENAI_API_KEY: ""
       PAPER_EVAL_MANAGE_GROBID: "false"
     steps:
       - name: Check out repository
@@ -39,6 +42,11 @@ jobs:
   benchmark-fixtures:
     name: Benchmark fixtures
     runs-on: ubuntu-latest
+    env:
+      LLM_PROVIDER: local
+      OPENAI_API_CALLS_ENABLED: "false"
+      OPENAI_API_KEY: ""
+      PSYCHPAPER_OPENAI_API_KEY: ""
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

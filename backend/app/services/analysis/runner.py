@@ -3,10 +3,8 @@ from __future__ import annotations
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
-import multiprocessing as mp
 import os
 from pathlib import Path
-from queue import Empty as QueueEmpty
 import re
 from time import monotonic
 from typing import Any, Callable
@@ -33,7 +31,9 @@ from app.services.analysis.table_analysis import analyze_tables
 from app.services.analysis.text_analysis import analyze_text
 from app.services.analysis.utils import extract_expected_refs, extract_refs_from_text
 from app.services.analysis.validity import build_run_validity
+from app.services.analysis.worker import run_worker
 from app.services.local_gpu import ensure_local_gpu_ready
+from app.services.report_citation import add_source_identity
 from app.services.storage import artifacts_dir
 from app.services.timing import utc_timestamp
 
@@ -358,6 +358,13 @@ def run_full_analysis(
         supp_figure_chunks=supp_figure_chunks,
     )
     paper_meta = _extract_meta(meta_chunks)
+    if document:
+        add_source_identity(paper_meta, document)
+    if document and not document.title and paper_meta.get("source") == "pdftotext":
+        title = str(paper_meta.get("title") or "").strip()
+        if title:
+            document.title = title
+            session.add(document)
     _emit_progress(progress_callback, 0.9, "Synthesizing executive report")
     _analysis_trace("run_full_analysis:synthesis:start")
     set_openai_usage_context(job_id=job_id, document_id=document_id, stage="synthesis")
@@ -500,6 +507,9 @@ def run_full_analysis(
             "narrative_synthesis_deep_calls": synthesis_deep_calls,
             "narrative_synthesis_deep_errors": synthesis_deep_errors,
             "narrative_synthesis_ran": synthesis_deep_calls > 0,
+            "narrative_synthesis_applied": bool(
+                summary.get("section_diagnostics", {}).get("narrative_synthesis_applied")
+            ),
         },
         "local_gpu": local_gpu_status,
         "openai_usage": openai_usage,
@@ -1399,10 +1409,9 @@ def _enforce_openai_stage_success(
 def _analysis_worker(
     kind: str,
     chunks: list[dict[str, Any]],
-    out_queue: Any,
     job_id: int | None = None,
     document_id: int | None = None,
-) -> None:
+) -> dict[str, Any]:
     try:
         kind_key = str(kind or "").strip().lower()
         set_openai_usage_context(job_id=job_id, document_id=document_id, stage=kind_key or "unknown")
@@ -1416,9 +1425,9 @@ def _analysis_worker(
             report = analyze_supplements(chunks)
         else:
             raise RuntimeError(f"unsupported analysis modality: {kind}")
-        out_queue.put({"ok": True, "report": report, "model_usage": snapshot_model_usage_counters()})
+        return {"ok": True, "report": report, "model_usage": snapshot_model_usage_counters()}
     except Exception as exc:
-        out_queue.put({"ok": False, "error": str(exc), "model_usage": snapshot_model_usage_counters()})
+        return {"ok": False, "error": str(exc), "model_usage": snapshot_model_usage_counters()}
 
 
 def _empty_usage_payload() -> dict[str, Any]:
@@ -1490,38 +1499,16 @@ def _run_analysis_subprocess(
     job_id: int | None = None,
     document_id: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
-    context = mp.get_context("spawn")
-    out_queue = context.Queue(maxsize=1)
-    proc = context.Process(target=_analysis_worker, args=(kind, chunks, out_queue, job_id, document_id))
-    started = monotonic()
-    proc.start()
-    proc.join(timeout_seconds)
-    elapsed_seconds = monotonic() - started
-
-    timed_out = proc.is_alive()
-    if timed_out:
-        proc.terminate()
-        proc.join(5)
+    result = run_worker(_analysis_worker, kind, chunks, job_id, document_id, timeout_seconds=timeout_seconds)
+    if result.timed_out or result.exitcode:
         mark_unmatched_openai_reservations_failed(
             job_id=job_id,
             document_id=document_id,
             stage=str(kind or "").strip().lower() or None,
-            error=f"{kind} analysis subprocess timed out",
+            error=f"{kind} analysis subprocess failed (exitcode={result.exitcode}, timeout={result.timed_out})",
         )
 
-    payload: dict[str, Any] = {}
-    payload_received = False
-    if not timed_out and int(proc.exitcode or 0) == 0:
-        try:
-            maybe_payload = out_queue.get_nowait()
-            if isinstance(maybe_payload, dict):
-                payload = maybe_payload
-                payload_received = True
-        except QueueEmpty:
-            payload = {}
-        except Exception:
-            payload = {}
-
+    payload = result.payload
     usage = payload.get("model_usage", {})
     if not isinstance(usage, dict):
         usage = {}
@@ -1531,19 +1518,20 @@ def _run_analysis_subprocess(
             kind=kind,
             chunk_count=len(chunks),
             timeout_seconds=timeout_seconds,
-            elapsed_seconds=elapsed_seconds,
-            timed_out=timed_out,
-            exitcode=int(proc.exitcode or 0),
-            payload_received=payload_received,
+            elapsed_seconds=result.elapsed_seconds,
+            timed_out=result.timed_out,
+            exitcode=result.exitcode,
+            payload_received=bool(payload),
             ok=bool(payload.get("ok")),
             error=payload.get("error"),
         ),
     }
 
+    usage["execution"].update(result.timings)
     if payload.get("ok") and isinstance(payload.get("report"), dict):
         return payload["report"], usage, ""
 
-    fail_reason = "timeout" if timed_out else f"exitcode={int(proc.exitcode or 0)}"
+    fail_reason = "timeout" if result.timed_out else f"exitcode={result.exitcode}"
     if payload.get("error"):
         fail_reason = f"{fail_reason}; {payload.get('error')}"
     return {}, usage, fail_reason
@@ -1619,10 +1607,8 @@ def _analyze_text_guarded(
     retry_fail_reason = ""
     if (
         "timeout" in str(fail_reason or "").lower()
-        and (
-            settings.llm_provider_normalized == "openai"
-            or bool(settings.analysis_local_text_subprocess_retry_enabled)
-        )
+        and settings.llm_provider_normalized == "local"
+        and settings.analysis_local_text_subprocess_retry_enabled
     ):
         retry_timeout_seconds = max(timeout_seconds + 180, timeout_seconds * 2)
         retry_report, retry_usage, retry_fail_reason = _run_analysis_subprocess(
@@ -1797,7 +1783,8 @@ def _modality_heartbeat_message(active_stages: list[str], *, elapsed_seconds: fl
     if not active:
         active = "modality"
     elapsed_minutes = max(1, int(elapsed_seconds // 60))
-    return f"Still analyzing {active} with local model/runtime ({elapsed_minutes} min elapsed)"
+    provider = "OpenAI" if settings.llm_provider_normalized == "openai" else "local model/runtime"
+    return f"Still analyzing {active} with {provider} ({elapsed_minutes} min elapsed)"
 
 
 def _modality_stage_heartbeat_progress(

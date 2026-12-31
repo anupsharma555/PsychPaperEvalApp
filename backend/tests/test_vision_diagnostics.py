@@ -338,6 +338,7 @@ def test_local_figure_analysis_uses_caption_first_for_scientific_caption(monkeyp
 def test_openai_figure_analysis_keeps_vision_for_scientific_caption(monkeypatch) -> None:
     prompts: list[str] = []
     monkeypatch.setattr(figure_analysis.settings, "llm_provider", "openai")
+    monkeypatch.setattr(figure_analysis.settings, "openai_api_calls_enabled", True)
     monkeypatch.setattr(figure_analysis.settings, "analysis_local_figure_caption_first_enabled", True)
     monkeypatch.setattr(
         figure_analysis,
@@ -497,6 +498,7 @@ def test_local_supplement_analysis_uses_caption_first_for_scientific_caption(mon
 def test_openai_supplement_analysis_keeps_vision_for_scientific_caption(monkeypatch) -> None:
     prompts: list[str] = []
     monkeypatch.setattr(supp_analysis.settings, "llm_provider", "openai")
+    monkeypatch.setattr(supp_analysis.settings, "openai_api_calls_enabled", True)
     monkeypatch.setattr(supp_analysis.settings, "analysis_local_supplement_caption_first_enabled", True)
     monkeypatch.setattr(
         supp_analysis,

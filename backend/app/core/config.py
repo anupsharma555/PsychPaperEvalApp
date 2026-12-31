@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
+
+from dotenv import dotenv_values
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,7 +13,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ROOT_DIR = Path(os.getenv("PAPER_EVAL_ROOT", Path(__file__).resolve().parents[3]))
 ENV_FILES = [
     str(ROOT_DIR / "backend" / ".env"),
-    str(ROOT_DIR / "secrets" / "openai.env"),
     str(ROOT_DIR / ".env"),
     ".env",
 ]
@@ -30,7 +31,8 @@ class Settings(BaseSettings):
     analysis_workers: int = 1
     analysis_use_process_pool: bool = True
     analysis_cleanup_orphans: bool = True
-    report_retention_enabled: bool = True
+    # Automatic pruning also removes the original assets and analysis history.
+    report_retention_enabled: bool = False
     report_retention_limit: int = 10
     archive_max_members: int = 200
     archive_max_uncompressed_bytes: int = 250_000_000
@@ -72,21 +74,25 @@ class Settings(BaseSettings):
     llm_image_format: str = "jpeg"
     llm_image_quality: int = 85
 
-    psychpaper_openai_api_key: Optional[str] = None
-    openai_api_key: Optional[str] = None
+    psychpaper_openai_api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    openai_api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
+    openai_api_calls_enabled: bool = False
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_text_model: str = "gpt-5-mini"
-    openai_deep_model: str = "gpt-5-mini"
-    openai_vision_model: str = "gpt-5-mini"
+    openai_text_model: str = "gpt-6-luna"
+    openai_deep_model: str = "gpt-6.2-sol"
+    openai_vision_model: str = "gpt-6.1-terra"
+    openai_ocr_model: str = "gpt-6.1-terra"
+    openai_max_ocr_calls_per_run: int = 2
     openai_timeout_sec: int = 120
     openai_json_mode_enabled: bool = True
     openai_send_temperature: bool = False
-    openai_reasoning_effort: Optional[str] = "minimal"
+    openai_reasoning_effort: Optional[str] = "low"
     openai_api_mode: str = "responses"
     openai_usage_guardrails_enabled: bool = True
     openai_usage_log_path: Path = Field(default=Path("data/openai_usage_ledger.jsonl"))
     openai_run_mode: str = "standard"
-    openai_max_cost_per_run_usd: float = 0.15
+    openai_max_cost_per_run_usd: float = 0.30
+    openai_max_cost_per_month_usd: float = 14.50
     openai_max_cost_per_day_usd: float = 2.00
     openai_max_calls_per_run: int = 36
     openai_max_output_tokens_per_run: int = 55000
@@ -105,8 +111,8 @@ class Settings(BaseSettings):
 
     grobid_url: str = "http://localhost:8070"
     grobid_timeout_sec: int = 120
-    grobid_consolidate_header: bool = True
-    grobid_consolidate_citations: bool = True
+    grobid_consolidate_header: bool = False
+    grobid_consolidate_citations: bool = False
     grobid_include_coordinates: bool = True
 
     pdffigures2_cmd: Optional[str] = None
@@ -157,6 +163,7 @@ class Settings(BaseSettings):
     analysis_narrative_overrides_enabled: bool = True
     analysis_narrative_overrides_subprocess_guard_enabled: bool = True
     analysis_narrative_overrides_subprocess_timeout_sec: int = 120
+    analysis_openai_section_extraction_enabled: bool = False
     analysis_section_extraction_enabled: bool = True
     analysis_section_extraction_max_points_per_section: int = 8
     analysis_section_extraction_subprocess_guard_enabled: bool = True
@@ -178,6 +185,8 @@ class Settings(BaseSettings):
 
     retain_source_files: bool = True
 
+    ocr_max_pages: int = 40
+    ocr_engine: Literal["auto", "tesseract", "doctr"] = "auto"
     doctr_enabled: bool = True
     doctr_det_arch: str = "db_resnet50"
     doctr_reco_arch: str = "crnn_vgg16_bn"
@@ -215,41 +224,26 @@ class Settings(BaseSettings):
     @property
     def llm_provider_normalized(self) -> str:
         provider = str(self.llm_provider or "local").strip().lower()
-        if provider in {"openai", "api"}:
+        if provider in {"openai", "api"} and self.openai_api_calls_enabled:
             return "openai"
         return "local"
 
     @property
     def openai_configured(self) -> bool:
-        return bool(self.resolved_openai_api_key)
+        return bool(self.openai_api_calls_enabled and self.resolved_openai_api_key)
 
     @property
     def resolved_openai_api_key(self) -> str:
+        if not self.openai_api_calls_enabled:
+            return ""
+
         def is_placeholder(value: str) -> bool:
             return value in {"", "YOUR_OPENAI_API_KEY", "OPENAI_API_KEY_PLACEHOLDER"}
 
         app_key = str(self.psychpaper_openai_api_key or "").strip()
         if not is_placeholder(app_key):
             return app_key
-        key = str(self.openai_api_key or "").strip()
-        if not is_placeholder(key):
-            return key
-        secrets_path = ROOT_DIR / "secrets" / "openai.env"
-        try:
-            for line in secrets_path.read_text(encoding="utf-8").splitlines():
-                if line.startswith("PSYCHPAPER_OPENAI_API_KEY="):
-                    secret_key = line.split("=", 1)[1].strip()
-                    if not is_placeholder(secret_key):
-                        return secret_key
-                    continue
-                if not line.startswith("OPENAI_API_KEY="):
-                    continue
-                secret_key = line.split("=", 1)[1].strip()
-                if not is_placeholder(secret_key):
-                    return secret_key
-        except Exception:
-            return "" if is_placeholder(key) else key
-        return "" if is_placeholder(key) else key
+        return ""
 
     @property
     def analysis_local_evidence_first_active(self) -> bool:
@@ -282,6 +276,8 @@ class Settings(BaseSettings):
 
     @property
     def effective_analysis_section_extraction_llm_enabled(self) -> bool:
+        if self.llm_provider_normalized == "openai" and not self.analysis_openai_section_extraction_enabled:
+            return False
         return bool(self.analysis_section_extraction_enabled and not self.analysis_local_evidence_first_active)
 
     @property
@@ -297,7 +293,46 @@ class Settings(BaseSettings):
         return bool(self.analysis_section_synthesis_v2_llm_enabled and not self.analysis_local_evidence_first_active)
 
 
-settings = Settings()
+def load_settings(root: Path = ROOT_DIR) -> Settings:
+    config = Settings()
+    config.llm_provider = config.llm_provider.strip().lower()
+    if config.llm_provider == "api":
+        config.llm_provider = "openai"
+    config.psychpaper_openai_api_key = None
+    config.openai_api_key = None
+    if not config.openai_api_calls_enabled or config.llm_provider not in {"auto", "openai"}:
+        return config
+
+    # Read just the project key, never a shell-wide credential or other file overrides.
+    path = root / "secrets" / "openai.env"
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_mode & 0o077)):
+        raise ValueError("Use a private regular file with mode 600 for secrets/openai.env.")
+    config.psychpaper_openai_api_key = dotenv_values(path, interpolate=False).get("PSYCHPAPER_OPENAI_API_KEY")
+    if not config.resolved_openai_api_key:
+        if config.llm_provider == "openai":
+            raise ValueError("OpenAI mode requires PSYCHPAPER_OPENAI_API_KEY in secrets/openai.env.")
+        config.openai_api_calls_enabled = False
+        config.llm_provider = "local"
+        return config
+
+    config.llm_provider = "openai"
+    config.openai_base_url = "https://api.openai.com/v1"
+    config.openai_usage_guardrails_enabled = True
+    config.analysis_section_verifier_enabled = False
+    config.analysis_verifier_enabled = False
+    config.analysis_summary_polish_enabled = False
+    return config
+
+
+def pin_worker_provider(config: Settings) -> None:
+    # Spawned workers import settings again. Don't re-evaluate auto if the file
+    # appears after a local session starts or disappears during a hosted run.
+    provider = config.llm_provider_normalized
+    os.environ["LLM_PROVIDER"] = provider
+    os.environ["OPENAI_API_CALLS_ENABLED"] = "true" if provider == "openai" else "false"
+
+
+settings = load_settings()
 
 
 def ensure_dirs() -> None:
