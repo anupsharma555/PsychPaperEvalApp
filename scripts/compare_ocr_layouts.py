@@ -85,7 +85,7 @@ def body_reference(page, bands) -> str:
     return body.replace("\r\n", "\n")
 
 
-def prepare(case: str, dest: Path) -> None:
+def render_source(case: str):
     import pypdfium2 as pdfium
 
     spec = CASES[case]
@@ -101,6 +101,12 @@ def prepare(case: str, dest: Path) -> None:
         page = document[spec["page"] - 1]
         image = page.render(scale=SCALE).to_pil().convert("RGB")
         body = body_reference(page, spec["body_bands"])
+    return image, body
+
+
+def prepare(case: str, dest: Path) -> None:
+    spec = CASES[case]
+    image, body = render_source(case)
     box = spec["crop"]
     top = min(box[1], spec["body_bands"][0][0])
     bottom = spec["body_bands"][-1][1]

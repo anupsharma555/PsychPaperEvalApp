@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import sys
-from copy import deepcopy
 from pathlib import Path
 
 
@@ -11,10 +10,8 @@ SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import batch_upstream_ab as batch_ab  # noqa: E402
 import compare_upstream_ab as upstream_ab  # noqa: E402
-
-
-SAMPLE_BATCH_PATH = PROJECT_ROOT / "test" / "upstream_ab" / "upstream_ab_batch_20260503_183327.json"
 
 
 def _chunk(modality: str, content: str, meta: dict[str, object], anchor: str = "") -> dict[str, object]:
@@ -26,22 +23,32 @@ def _chunk(modality: str, content: str, meta: dict[str, object], anchor: str = "
     }
 
 
-def _load_sample_batch() -> dict:
-    return json.loads(SAMPLE_BATCH_PATH.read_text(encoding="utf-8"))
+def _synthetic_batch(rates: tuple[float, float] = (0.08, 0.40)) -> dict:
+    """Exercise the production aggregator at both inclusive section limits."""
+    documents = [
+        {
+            "document_id": index,
+            "variants": {
+                "baseline": {"parsed_chunks": {"wrong_section_rate": 0.50}},
+                "section_boundary_ledger": {"parsed_chunks": {"wrong_section_rate": rate}},
+            },
+            "media_variants": {
+                "clean_caption_first": {
+                    "figure_ref_recall": 1.0,
+                    "table_ref_recall": 0.5,
+                    "supplementary_figure_ref_recall": 1.0,
+                    "supplementary_table_ref_recall": 0.0,
+                    "artifact_text_rate": 0.25,
+                },
+            },
+        }
+        for index, rate in enumerate(rates, start=1)
+    ]
+    return {"document_count": len(documents), "documents": documents, "aggregate": batch_ab._aggregate(documents)}
 
 
-def _explicit_clean_media_metrics() -> dict[str, float]:
-    return {
-        "mean_figure_ref_recall": 0.795,
-        "mean_table_ref_recall": 0.15,
-        "mean_supplementary_figure_ref_recall": 0.75,
-        "mean_supplementary_table_ref_recall": 0.1,
-        "mean_artifact_text_rate": 0.456,
-    }
-
-
-def test_section_boundary_ledger_sample_batch_stays_within_observed_wrong_section_budget() -> None:
-    payload = _load_sample_batch()
+def test_section_boundary_ledger_synthetic_batch_stays_within_wrong_section_budget() -> None:
+    payload = _synthetic_batch()
     ledger = payload["aggregate"]["section_variants"]["section_boundary_ledger"]
     threshold = upstream_ab.UPSTREAM_AB_REGRESSION_THRESHOLDS[
         "section_boundary_ledger_mean_wrong_section_rate_max"
@@ -50,7 +57,7 @@ def test_section_boundary_ledger_sample_batch_stays_within_observed_wrong_sectio
         "section_boundary_ledger_document_wrong_section_rate_max"
     ]
 
-    assert ledger["mean_wrong_section_rate"] <= threshold
+    assert ledger["mean_wrong_section_rate"] == 0.24 <= threshold
     assert ledger["wrong_section_wins"] == payload["document_count"]
     assert all(
         row["variants"]["section_boundary_ledger"]["parsed_chunks"]["wrong_section_rate"] <= per_document_threshold
@@ -58,12 +65,19 @@ def test_section_boundary_ledger_sample_batch_stays_within_observed_wrong_sectio
     )
 
 
-def test_upstream_ab_regression_thresholds_accept_sample_batch_with_explicit_media_recall() -> None:
-    payload = _load_sample_batch()
-    payload = deepcopy(payload)
-    payload["aggregate"]["media_variants"]["clean_caption_first"].update(_explicit_clean_media_metrics())
-
+def test_upstream_ab_regression_thresholds_require_explicit_media_recall() -> None:
+    payload = _synthetic_batch()
     assert upstream_ab.evaluate_regression_thresholds(payload) == []
+    del payload["aggregate"]["media_variants"]["clean_caption_first"]["mean_supplementary_table_ref_recall"]
+    failures = upstream_ab.evaluate_regression_thresholds(payload)
+    assert len(failures) == 1 and "mean_supplementary_table_ref_recall" in failures[0]
+
+
+def test_mean_and_per_document_section_limits_are_enforced_independently() -> None:
+    high_mean = upstream_ab.evaluate_regression_thresholds(_synthetic_batch((0.25, 0.25)))
+    outlier = upstream_ab.evaluate_regression_thresholds(_synthetic_batch((0.01, 0.41)))
+    assert len(high_mean) == 1 and high_mean[0].startswith("section_boundary_ledger wrong_section_rate")
+    assert len(outlier) == 1 and outlier[0].startswith("document 2 section_boundary_ledger wrong_section_rate")
 
 
 def test_media_metrics_report_table_and_supplement_recall_explicitly() -> None:
@@ -103,22 +117,9 @@ def test_artifact_text_rate_threshold_flags_noisy_figure_processing() -> None:
         ],
         mode="caption_plus_ocr",
     )
-    payload = {
-        "aggregate": {
-            "section_variants": {
-                "section_boundary_ledger": {
-                    "mean_wrong_section_rate": 0.10,
-                }
-            },
-            "media_variants": {
-                "clean_caption_first": {
-                    **_explicit_clean_media_metrics(),
-                    "mean_artifact_text_rate": noisy_metrics["artifact_text_rate"],
-                }
-            },
-        },
-        "documents": [],
-    }
+    payload = _synthetic_batch()
+    media = payload["aggregate"]["media_variants"]["clean_caption_first"]
+    media["mean_artifact_text_rate"] = noisy_metrics["artifact_text_rate"]
 
     failures = upstream_ab.evaluate_regression_thresholds(payload)
 

@@ -49,7 +49,7 @@ def test_local_text_preselection_reduces_llm_chunks_while_preserving_scientific_
     for idx in range(4):
         chunks.append(_chunk(f"C{idx}", f"Conclusion paragraph {idx} summarizes future research.", "conclusion"))
 
-    report = text_analysis.analyze_text(chunks)
+    report = text_analysis.analyze_text(chunks, force_llm_enabled=True)
     diagnostics = report["diagnostics"]
     combined_prompt = "\n".join(prompts)
 
@@ -97,7 +97,7 @@ def test_local_text_batch_budget_packs_medium_scientific_chunks(monkeypatch) -> 
         for idx in range(4)
     ]
 
-    report = text_analysis.analyze_text(chunks)
+    report = text_analysis.analyze_text(chunks, force_llm_enabled=True)
 
     assert report["diagnostics"]["llm_batches"] == 1
     assert report["diagnostics"]["llm_prompt_blocks"] == [4]
@@ -162,7 +162,7 @@ def test_hosted_text_overlaps_three_calls_and_preserves_order_and_usage(monkeypa
     monkeypatch.setattr(text_analysis, "chat_text_fast", chat)
     context = copy_context()
     context.run(openai_usage.set_usage_context, **usage)
-    report = context.run(text_analysis.analyze_text, chunks)
+    report = context.run(text_analysis.analyze_text, chunks, force_llm_enabled=True)
     assert context.run(openai_usage.current_usage_context) == usage
     assert peak == 3
     details = report["diagnostics"]["llm_batch_details"]
@@ -181,7 +181,7 @@ def test_hosted_text_stops_scheduling_after_failure(monkeypatch) -> None:
 
     monkeypatch.setattr(text_analysis, "chat_text_fast", chat)
     with pytest.raises(openai_usage.OpenAIBudgetExceeded, match="run budget reached"):
-        text_analysis.analyze_text(chunks)
+        text_analysis.analyze_text(chunks, force_llm_enabled=True)
     assert 1 <= len(calls) <= 3
 
 
@@ -194,5 +194,5 @@ def test_local_text_batches_stay_on_calling_thread(monkeypatch) -> None:
         return "{}"
 
     monkeypatch.setattr(text_analysis, "chat_text_fast", chat)
-    text_analysis.analyze_text(chunks)
+    text_analysis.analyze_text(chunks, force_llm_enabled=True)
     assert threads == [get_ident()] * len(chunks)

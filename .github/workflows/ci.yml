@@ -56,10 +56,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Validate multi-paper benchmark manifest
+      - name: Validate benchmark manifests against tracked references and gold files
         run: |
-          python scripts/run_multi_paper_benchmark.py --tier release --include-unscored --validate-only
-          python scripts/run_multi_paper_benchmark.py --tier deep --include-unscored --validate-only
+          python scripts/run_multi_paper_benchmark.py --tier release --include-unscored --validate-only --fixtures-only
+          python scripts/run_multi_paper_benchmark.py --tier deep --include-unscored --validate-only --fixtures-only
 
       - name: Validate gold fixtures
         run: |

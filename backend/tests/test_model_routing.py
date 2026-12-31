@@ -19,7 +19,8 @@ def test_text_analysis_uses_fast_text_model(monkeypatch) -> None:
                 "anchor": "section:methods:1",
                 "content": "Randomized trial with clear inclusion criteria.",
             }
-        ]
+        ],
+        force_llm_enabled=True,
     )
     assert calls
     assert "strict section fidelity" in calls[0]["prompt"].lower()
@@ -59,7 +60,8 @@ def test_text_analysis_backfills_sparse_discussion_and_conclusion(monkeypatch) -
                 "anchor": "section:Discussion:5",
                 "content": "Overall we believe this technique will be useful when studying gene interactions.",
             },
-        ]
+        ],
+        force_llm_enabled=True,
     )
 
     packets = result["evidence_packets"]
@@ -358,7 +360,8 @@ def test_text_analysis_drops_invalid_anchor_absence_spam(monkeypatch) -> None:
                 "anchor": "html:para:0",
                 "content": "Randomized participants were assigned to placebo or active treatment.",
             }
-        ]
+        ],
+        force_llm_enabled=True,
     )
     assert result["evidence_packets"] == []
 
@@ -372,7 +375,8 @@ def test_text_analysis_adds_access_limited_note(monkeypatch) -> None:
         [
             {"anchor": "html:para:1", "content": "Already a subscriber? Access your subscription credentials."},
             {"anchor": "html:para:2", "content": "Purchase this article to access the full text."},
-        ]
+        ],
+        force_llm_enabled=True,
     )
     assert len(result["analysis_notes"]) == 1
     assert "access-limited" in result["analysis_notes"][0]
@@ -405,7 +409,8 @@ def test_text_analysis_heuristic_fallback_recovers_section_packets(monkeypatch) 
                 "content": "These findings suggest a shared mechanism and highlight limitations in generalizability.",
                 "meta": '{"section_norm":"discussion"}',
             },
-        ]
+        ],
+        force_llm_enabled=True,
     )
     packets = result["evidence_packets"]
     assert packets
@@ -441,7 +446,8 @@ def test_text_analysis_uses_chunk_fallback_when_llm_returns_empty(monkeypatch) -
                 "anchor": "section:CONCLUSIONS:4",
                 "content": "In conclusion, corticostriatal dysconnectivity may underlie transdiagnostic reward impairment.",
             },
-        ]
+        ],
+        force_llm_enabled=True,
     )
     assert len(result["evidence_packets"]) >= 4
     section_labels = {packet.get("section_label") for packet in result["evidence_packets"]}

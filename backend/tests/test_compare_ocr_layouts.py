@@ -1,6 +1,7 @@
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 import pytest
 
+from scripts import compare_ocr_layouts
 from scripts.compare_ocr_layouts import CASES, partition, prepare, score_case, score_text
 
 
@@ -29,11 +30,21 @@ def test_partition_uses_word_center_and_excludes_caption():
 
 
 @pytest.mark.parametrize("case,body_count,figure_count", [("psychiatry", 3, 18), ("forecasting", 29, 92)])
-def test_page_crops_recombine_and_external_scoring_keeps_regions_separate(tmp_path, case, body_count, figure_count):
+def test_page_crops_recombine_and_external_scoring_keeps_regions_separate(tmp_path, monkeypatch, case, body_count, figure_count):
+    # The original PDFs are local. Exercise the same reviewed crop boundaries
+    # and scoring against a non-uniform page on every checkout.
+    page_image = Image.new("RGB", (1800, 2350), "white")
+    drawing = ImageDraw.Draw(page_image)
+    drawing.line((0, 0, 1799, 2349), fill="navy", width=4)
+    drawing.rectangle(CASES[case]["crop"], outline="black", width=3)
+    body_text = "Sample counts " + " ".join(str(i) for i in range(body_count))
+    monkeypatch.setattr(compare_ocr_layouts, "render_source", lambda _: (page_image, body_text))
     prepare(case, tmp_path)
     with Image.open(tmp_path / "whole.png") as page, Image.open(tmp_path / "body.png") as body:
         with Image.open(tmp_path / "figure.png") as figure:
             box = CASES[case]["crop"]
+            assert figure.getextrema() != ((255, 255),) * 3
+            assert figure.size == (box[2] - box[0], box[3] - box[1])
             assert body.crop(box).getextrema() == ((255, 255),) * 3
             body.paste(figure, box)
             assert ImageChops.difference(page, body).getbbox() is None

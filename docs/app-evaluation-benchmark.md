@@ -121,6 +121,8 @@ The current multi-paper manifest is `benchmarks/multi_paper_benchmark.json`. Val
 python3 scripts/run_multi_paper_benchmark.py --tier release --include-unscored --validate-only
 ```
 
+For a clean checkout without paper PDFs, append `--fixtures-only` to this validation command. CI uses that mode to check case IDs, source paths, gold files, reference documents and tier coverage. It cannot run papers or establish local corpus readiness. Ordinary validation and execution still require the PDFs.
+
 Cases marked `diagnostic_coverage` exercise processing-stage and paper-component coverage and now have final-report gold-standard JSON targets. They still need reviewed reference markdown before they become fully scored release gates.
 
 The manifest also reports known gaps. In the current public fixture set, supplement handling is part of the benchmark standard, one fixture is supplement-only, and several fixtures cite online supplements. The benchmark should verify that synthesis explicitly notes unavailable, partial, or supplement-only evidence. A reference-scored supplement-heavy case is still needed before release/deep runs can claim full supplement scoring coverage.
