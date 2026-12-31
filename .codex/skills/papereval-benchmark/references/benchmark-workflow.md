@@ -26,6 +26,8 @@ Prefer existing repo scripts over hand-written command logic:
 python3 scripts/run_multi_paper_benchmark.py --tier release --include-unscored --validate-only
 ```
 
+If the checkout lacks the source PDFs, add `--fixtures-only` to the runner’s `--validate-only` command above. This checks tracked references, case IDs and PDF paths against the gold files. Omit the flag to check that the PDFs are present. Never combine it with `--execute`.
+
 For deeper local checks:
 
 ```bash
