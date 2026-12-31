@@ -79,7 +79,12 @@ def reserve_openai_call(
     if not _guardrails_enabled():
         return None
 
+    context = current_usage_context()
+    if context["job_id"] is None or context["document_id"] is None or context["stage"] == "unknown":
+        raise OpenAIBudgetExceeded("Missing job, document or stage for OpenAI usage.")
     output_cap = max(0, int(max_output_tokens or 0))
+    if not output_cap:
+        raise OpenAIBudgetExceeded("OpenAI calls require an output limit.")
     estimate = estimate_cost_usd(
         model=model,
         input_tokens=max(0, int(estimated_input_tokens or 0)),
@@ -122,6 +127,9 @@ def record_openai_result(
     error: str = "",
 ) -> dict[str, Any]:
     parsed = parse_openai_usage(usage or {})
+    if status in {"succeeded", "unusable"} and (not parsed["input_tokens"] or not parsed["output_tokens"]):
+        # Retain the reservation when a response lacks usable billing data.
+        status = "uncertain"
     cost = estimate_cost_usd(model=model, **parsed)
     entry = {
         "event_type": "actual",
@@ -191,7 +199,7 @@ def mark_unmatched_openai_reservations_failed(
                     "model": str(row.get("model") or ""),
                     "modality": str(row.get("modality") or "unknown"),
                     "response_id": "",
-                    "status": "failed",
+                    "status": "uncertain",
                     "error": str(error or "reservation abandoned")[:500],
                     "estimated_cost_usd": 0.0,
                     "input_tokens": 0,
@@ -288,6 +296,15 @@ def _ledger_path() -> Path:
 
 def _prices_for_model(model: str) -> dict[str, float]:
     key = str(model or "").strip().lower()
+    # Standard short-context rates per million tokens. PaperEval sends bounded excerpts.
+    rates = {
+        "gpt-6-luna": (0.10, 0.01, 0.50),
+        "gpt-6.1-terra": (1.00, 0.05, 5.00),
+        "gpt-6.2-sol": (2.00, 0.10, 10.00),
+    }
+    if key in rates:
+        inp, cached, out = rates[key]
+        return {"input": inp, "cached_input": cached, "output": out}
     if key.startswith("gpt-5-mini"):
         return {"input": 0.25, "cached_input": 0.025, "output": 2.00}
     if key.startswith("gpt-5-nano"):
@@ -319,11 +336,16 @@ def _enforce_limits(summary: dict[str, Any], reservation: dict[str, Any]) -> Non
     call_cap = int(settings.openai_max_calls_per_run or 0)
     output_cap = int(settings.openai_max_output_tokens_per_run or 0)
 
+    if reservation.get("modality") == "ocr" and summary["ocr_calls"] >= settings.openai_max_ocr_calls_per_run:
+        raise OpenAIBudgetExceeded("OpenAI OCR call limit reached.")
     if run_cap > 0 and float(summary["run_cost_usd"]) + next_cost > run_cap:
         raise OpenAIBudgetExceeded(
             f"OpenAI run budget would be exceeded: ${summary['run_cost_usd']:.4f} + "
             f"${next_cost:.4f} > ${run_cap:.4f}."
         )
+    month_cap = min(15.0, float(settings.openai_max_cost_per_month_usd))
+    if month_cap <= 0 or float(summary["month_cost_usd"]) + next_cost > month_cap:
+        raise OpenAIBudgetExceeded(f"OpenAI monthly budget would be exceeded (limit ${month_cap:.2f}).")
     if day_cap > 0 and float(summary["day_cost_usd"]) + next_cost > day_cap:
         raise OpenAIBudgetExceeded(
             f"OpenAI daily budget would be exceeded: ${summary['day_cost_usd']:.4f} + "
@@ -339,30 +361,44 @@ def _enforce_limits(summary: dict[str, Any], reservation: dict[str, Any]) -> Non
 
 
 def _summarize_rows(rows: list[dict[str, Any]], *, job_id: int | None, day: str) -> dict[str, Any]:
-    actual_reservations = {str(row.get("reservation_id") or "") for row in rows if row.get("event_type") == "actual"}
+    # Keep an interrupted request's estimate until its real result arrives.
+    # An "uncertain" marker is not a second request or a settlement.
+    settled = {
+        row["reservation_id"] for row in rows
+        if row.get("event_type") == "actual" and row.get("status") != "uncertain" and row.get("reservation_id")
+    }
     run_cost = 0.0
     day_cost = 0.0
+    month_cost = 0.0
     run_calls = 0
+    ocr_calls = 0
     run_output_reserved = 0
     for row in rows:
         event_type = row.get("event_type")
         row_job = row.get("job_id")
         row_day = str(row.get("created_day") or "")
         cost = float(row.get("estimated_cost_usd", 0.0) or 0.0)
-        if event_type == "reservation" and str(row.get("reservation_id") or "") in actual_reservations:
+        if event_type == "reservation" and row.get("reservation_id") in settled:
+            continue
+        if row.get("status") == "uncertain":
             continue
         if event_type not in {"reservation", "actual"}:
             continue
+        if row_day[:7] == day[:7]:
+            month_cost += cost
         if row_day == day:
             day_cost += cost
         if job_id is not None and row_job == job_id:
             run_cost += cost
             run_calls += 1
+            ocr_calls += int(row.get("modality") == "ocr")
             run_output_reserved += int(row.get("max_output_tokens", row.get("output_tokens", 0)) or 0)
     return {
         "run_cost_usd": run_cost,
         "day_cost_usd": day_cost,
+        "month_cost_usd": month_cost,
         "run_calls": run_calls,
+        "ocr_calls": ocr_calls,
         "run_output_tokens_reserved": run_output_reserved,
     }
 
@@ -371,7 +407,7 @@ def _summarize_actuals(rows: list[dict[str, Any]]) -> dict[str, Any]:
     totals = _empty_summary()
     by_stage: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if row.get("event_type") != "actual" or row.get("status") != "succeeded":
+        if row.get("event_type") != "actual" or row.get("status") not in {"succeeded", "unusable"}:
             continue
         stage = str(row.get("stage") or row.get("modality") or "unknown")
         stage_totals = by_stage.setdefault(stage, _empty_usage_totals())
@@ -460,7 +496,7 @@ def _now_iso() -> str:
 def _int_value(*values: Any) -> int:
     for value in values:
         try:
-            return max(0, int(value or 0))
+            return max(0, int(value))
         except Exception:
             continue
     return 0

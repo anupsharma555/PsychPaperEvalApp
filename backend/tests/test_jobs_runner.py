@@ -6,6 +6,21 @@ from app.services import jobs
 from app.services import pipeline
 
 
+def test_diagnostic_server_cleanup_leaves_desktop_workers_alone(monkeypatch, tmp_path):
+    monkeypatch.setenv("PAPER_EVAL_ROOT", str(tmp_path))
+    monkeypatch.setenv("PAPER_EVAL_BACKEND_PORT", "8000")
+    desktop = jobs._worker_pid_file()
+    desktop.parent.mkdir()
+    desktop.write_text('{"workers": []}')
+    monkeypatch.setenv("PAPER_EVAL_BACKEND_PORT", "8765")
+    diagnostic = jobs._worker_pid_file()
+    diagnostic.write_text('{"workers": []}')
+    jobs._cleanup_orphan_workers()
+    assert desktop.exists() and not diagnostic.exists()
+    monkeypatch.delenv("PAPER_EVAL_BACKEND_PORT")
+    assert jobs._worker_pid_file() == desktop
+
+
 def test_job_runner_init_does_not_recover_jobs(monkeypatch) -> None:
     def fail_recovery() -> int:
         raise AssertionError("job recovery should not run during construction")

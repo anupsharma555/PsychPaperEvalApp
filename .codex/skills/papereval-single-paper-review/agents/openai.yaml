@@ -1,0 +1,4 @@
+interface:
+  display_name: "PaperEval Single Paper Review"
+  short_description: "Review one paper against source evidence"
+  default_prompt: "Use $papereval-single-paper-review to review one PaperEval report against its source evidence."

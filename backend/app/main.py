@@ -6,7 +6,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
 
 from app.api.routes import router
-from app.core.config import ROOT_DIR, ensure_dirs, settings
+from app.core.config import ROOT_DIR, ensure_dirs, pin_worker_provider, settings
 from app.db.session import engine, init_db
 from app.services.jobs import job_runner
 from app.services.report_retention import enforce_report_retention
@@ -25,6 +25,7 @@ app.add_middleware(
 
 @app.on_event("startup")
 def startup() -> None:
+    pin_worker_provider(settings)
     ensure_dirs()
     init_db()
     if settings.report_retention_enabled:

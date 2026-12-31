@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This benchmark evaluates whether PsychPaperEvalApp produces useful, trustworthy psychiatric paper analyses. Unit tests still protect code behavior. This benchmark is the product-quality standard for judging full app runs, model/provider changes, parser changes, desktop releases, and prompt or synthesis changes.
+This benchmark evaluates whether PsychPaperEvalApp produces useful, trustworthy psychiatric paper analyses. Unit tests still protect code behavior. This benchmark is the product-quality standard for judging full app runs, local model changes, parser changes, desktop releases, and prompt or synthesis changes.
 
 The benchmark should answer:
 
@@ -18,8 +18,8 @@ Non-goals:
 
 - Replacing backend unit tests, parser tests, API tests, or desktop smoke tests.
 - Treating diagnostic-only cases as release gates before reviewed reference markdown exists.
-- Running live model/provider/API work without explicit benchmark execution intent.
-- Committing private PDFs, secrets, runtime databases, OpenAI ledgers, or full proprietary paper text.
+- Running hosted calls in the routine benchmark. Keep approved hosted diagnostics separate from local release scores.
+- Committing private PDFs, secrets, runtime databases, or full proprietary paper text.
 
 ## Benchmark Tiers
 
@@ -115,11 +115,13 @@ Run at least five cases:
 
 The Sharma 2017 case can count as the psychiatric/neuroimaging case. Other cases may be private local fixtures, but their benchmark scorecards should not include private paper text beyond short labels and aggregate metrics.
 
-The current multi-paper manifest is `benchmarks/multi_paper_benchmark.json`. Validate the release corpus without spending model/API time:
+The current multi-paper manifest is `benchmarks/multi_paper_benchmark.json`. Validate the release corpus without running model work:
 
 ```bash
 python3 scripts/run_multi_paper_benchmark.py --tier release --include-unscored --validate-only
 ```
+
+For a clean checkout without paper PDFs, append `--fixtures-only` to this validation command. CI uses that mode to check case IDs, source paths, gold files, reference documents and tier coverage. It cannot run papers or establish local corpus readiness. Ordinary validation and execution still require the PDFs.
 
 Cases marked `diagnostic_coverage` exercise processing-stage and paper-component coverage and now have final-report gold-standard JSON targets. They still need reviewed reference markdown before they become fully scored release gates.
 
@@ -134,7 +136,7 @@ Run eight to twelve papers covering:
 - Psychiatry, neuroscience, clinical trial, systematic review, and methods-heavy papers.
 - Clean born-digital PDFs and degraded/scanned PDFs.
 - Papers with meaningful tables, figures, and supplements.
-- At least one intentional failure path: bad URL, unavailable supplement, budget cap, or provider/model unavailable.
+- At least one intentional failure path: bad URL, unavailable supplement, local runtime cap, or local model unavailable.
 
 ## Scoring Dimensions
 
@@ -146,7 +148,7 @@ The benchmark should cover these processing stages across the selected case set:
 - Parser extraction and parser diagnostics.
 - Text, table, figure, and supplement analysis.
 - Reconcile and synthesis.
-- Analysis diagnostics, cost/runtime diagnostics, and desktop operator review.
+- Analysis diagnostics, runtime diagnostics, and desktop operator review.
 
 It should cover these scientific paper components:
 
@@ -203,8 +205,8 @@ Pass evidence:
 Pass evidence:
 
 - `run_timeline.json` and `analysis_diagnostics.json` exist and include stage timings.
-- OpenAI/local provider mode is visible.
-- Cost and token estimates are present for OpenAI runs and respect configured caps.
+- Local provider/model mode is visible.
+- Runtime and token diagnostics are present where available and respect configured local caps.
 - Failures are explicit with `error.log` or diagnostics, and do not produce valid-looking reports.
 
 ### 7. Desktop Operator Experience - 10 points
@@ -212,7 +214,7 @@ Pass evidence:
 Pass evidence:
 
 - Desktop/backend startup reaches readiness or reports the blocker.
-- GROBID/model/provider readiness is visible.
+- GROBID/local model/provider readiness is visible.
 - The UI exposes source coverage, model calls, estimated cost, and report diagnostics.
 - Closing the app cleans up app-owned background services where configured.
 
@@ -229,7 +231,7 @@ Hard gates:
 - No silent successful report when required LLM/provider calls failed.
 - No report without source provenance.
 - No unsupported or hallucinated primary result in the executive summary.
-- No hidden budget/cost overrun for OpenAI runs.
+- No hidden runtime, token, or local-resource overrun.
 - No destructive or privacy-unsafe benchmark artifact committed to git.
 
 ## Evidence Ladder
@@ -246,13 +248,13 @@ Use the lowest-cost evidence that proves the criterion:
 Each benchmark review should record:
 
 - Git commit or local diff note.
-- Environment: parser engine, backend profile, model/provider, cost caps, GROBID status.
+- Environment: parser engine, backend profile, local model/provider, local caps, GROBID status.
 - Cases run and artifact paths.
 - Weighted score and hard gate result.
 - Three strongest failures or regressions.
 - Decision: pass, conditional, or fail.
 
-Do not commit private PDFs, secrets, runtime databases, OpenAI ledgers, or full proprietary paper text. Store local-only run artifacts under ignored runtime or test output locations unless they are intentionally public fixtures.
+Do not commit private PDFs, secrets, runtime databases, or full proprietary paper text. Store local-only run artifacts under ignored runtime or test output locations unless they are intentionally public fixtures.
 
 ## Reference Authoring
 

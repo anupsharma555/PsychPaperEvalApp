@@ -1864,6 +1864,9 @@ def test_synthesize_report_uses_raw_chunks_for_intro_when_packets_sparse() -> No
 
 
 def test_synthesize_report_verifier_pass_can_correct_narrative(monkeypatch) -> None:
+    # Limit this test's two scripted replies to the narrative and verifier.
+    monkeypatch.setattr(synthesis.settings, "analysis_section_extraction_enabled", False)
+    monkeypatch.setattr(synthesis, "_llm_executive_report_synthesis", lambda **kwargs: {})
     responses = iter(
         [
             (

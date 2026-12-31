@@ -48,10 +48,11 @@ def build_run_validity(
         if isinstance(quality_backend_audit.get("blockers"), dict)
         else False,
         "narrative_synthesis_calls_zero": narrative_synthesis_missing,
+        "narrative_synthesis_unusable": quality_backend_audit["blockers"]["narrative_synthesis_unusable"],
         "diagnostics_missing": diagnostics_missing,
         "source_provenance_missing": source_provenance_missing,
     }
-    provider_failure = _provider_failure(summary, diag)
+    provider_failure = _provider_failure(summary, diag, quality_backend_audit)
     budget_blocked = _budget_blocked(summary, diag, run_note)
     if provider_key == "openai":
         blockers["provider_failure"] = provider_failure
@@ -61,6 +62,8 @@ def build_run_validity(
     valid = not reasons
     fallback_reasons = _fallback_reasons(fallback_audit)
     warning_reasons = _warning_reasons(prompt_budget_audit, fallback_audit=fallback_audit, provider=provider_key)
+    if quality_backend_audit["narrative_synthesis_applied"] and quality_backend_audit["narrative_synthesis_deep_errors"]:
+        warning_reasons.append("synthesis_partial_failure")
     return {
         "run_validity": "valid" if valid else "invalid",
         "valid": valid,
@@ -124,6 +127,8 @@ def invalid_report_reason(validity: dict[str, Any] | None, *, provider: str = "o
         return "Section extraction was disabled, so the report should be rerun with section-level extraction enabled."
     if "narrative_synthesis_calls_zero" in reasons:
         return _provider_display_name(provider_key) + " narrative synthesis did not run."
+    if "narrative_synthesis_unusable" in reasons:
+        return "Required synthesis produced no usable, evidence-supported narrative."
     if "diagnostics_missing" in reasons:
         return "Analysis diagnostics are missing, so the report validity cannot be verified."
     if "source_provenance_missing" in reasons:
@@ -295,6 +300,11 @@ def _build_quality_backend_audit(summary: dict[str, Any], diagnostics: dict[str,
         "section_extraction_disabled": section_extraction_enabled is False,
         "narrative_synthesis_calls_zero": bool(synthesis_audit.get("narrative_synthesis_required"))
         and int(synthesis_audit.get("narrative_synthesis_deep_calls", 0) or 0) <= 0,
+        "narrative_synthesis_unusable": (
+            synthesis_audit["narrative_synthesis_required"]
+            and synthesis_audit["narrative_synthesis_ran"]
+            and synthesis_audit["narrative_synthesis_applied"] is False
+        ),
     }
     return {
         "passed": not any(bool(value) for value in blockers.values()),
@@ -308,7 +318,7 @@ def _build_quality_backend_audit(summary: dict[str, Any], diagnostics: dict[str,
 
 
 def _synthesis_model_audit(summary: dict[str, Any], diagnostics: dict[str, Any]) -> dict[str, Any]:
-    synthesis_diag = diagnostics.get("synthesis_diagnostics", {})
+    synthesis_diag = diagnostics.get("synthesis_diagnostics")
     if not isinstance(synthesis_diag, dict):
         synthesis_diag = summary.get("synthesis_diagnostics", {})
     if not isinstance(synthesis_diag, dict):
@@ -329,12 +339,18 @@ def _synthesis_model_audit(summary: dict[str, Any], diagnostics: dict[str, Any])
         deep_errors = int(_numeric(synthesis_usage.get("deep_errors")))
 
     required = narrative_required if isinstance(narrative_required, bool) else narrative_enabled
+    # Legacy reports lack an application marker. All attempts failing is
+    # conclusive, while successful calls alone leave acceptance unknown.
+    applied = synthesis_diag.get("narrative_synthesis_applied")
+    if deep_errors >= deep_calls:
+        applied = False
     return {
         "narrative_overrides_enabled": narrative_enabled if isinstance(narrative_enabled, bool) else None,
         "narrative_synthesis_required": bool(required) if isinstance(required, bool) else False,
         "narrative_synthesis_deep_calls": deep_calls,
         "narrative_synthesis_deep_errors": deep_errors,
         "narrative_synthesis_ran": deep_calls > 0,
+        "narrative_synthesis_applied": applied if isinstance(applied, bool) else None,
     }
 
 
@@ -465,12 +481,23 @@ def _warning_reasons(
     return list(dict.fromkeys(reasons))
 
 
-def _provider_failure(summary: dict[str, Any], diagnostics: dict[str, Any]) -> bool:
+def _provider_failure(summary: dict[str, Any], diagnostics: dict[str, Any], quality: dict[str, Any]) -> bool:
+    # A secondary deep pass can fail after the required narrative succeeded.
+    # Only discount errors explicitly attributed to that synthesis stage.
+    recovered = quality["narrative_synthesis_deep_errors"] if quality["narrative_synthesis_applied"] else 0
+
+    def has_failure(usage: dict[str, Any], accounted_for: int) -> bool:
+        return (
+            _numeric(usage.get("text_errors")) > 0
+            or _numeric(usage.get("vision_errors")) > 0
+            or _numeric(usage.get("deep_errors")) > accounted_for
+        )
+
     model_usage = diagnostics.get("model_usage", {})
     if not isinstance(model_usage, dict):
         model_usage = summary.get("model_usage", {})
     if isinstance(model_usage, dict):
-        if sum(_numeric(model_usage.get(key)) for key in ("text_errors", "deep_errors", "vision_errors")) > 0:
+        if has_failure(model_usage, recovered):
             return True
 
     fallback_counts = diagnostics.get("fallback_counts_by_reason", {})
@@ -482,10 +509,10 @@ def _provider_failure(summary: dict[str, Any], diagnostics: dict[str, Any]) -> b
 
     stage_usage = diagnostics.get("stage_model_usage", {})
     if isinstance(stage_usage, dict):
-        for usage in stage_usage.values():
+        for stage, usage in stage_usage.items():
             if not isinstance(usage, dict):
                 continue
-            if sum(_numeric(usage.get(key)) for key in ("text_errors", "deep_errors", "vision_errors")) > 0:
+            if has_failure(usage, recovered if stage == "synthesis" else 0):
                 return True
 
     uncertainty_gaps = summary.get("uncertainty_gaps", [])

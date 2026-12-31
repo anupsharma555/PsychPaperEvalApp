@@ -16,6 +16,7 @@ from app.db.session import engine
 from app.services.analysis.intermediate_artifacts import write_intermediate_stage_index
 from app.services.analysis.latency import build_latency_profile
 from app.services.analysis.runner import run_full_analysis
+from app.services.analysis.openai_usage import set_usage_context
 from app.services.parser import parse_document_assets
 from app.services.report_retention import enforce_report_retention
 from app.services.storage import artifacts_dir
@@ -119,6 +120,7 @@ def run_pipeline(job_id: int) -> None:
                 session.add(job)
                 session.commit()
 
+            set_usage_context(job_id=job.id, document_id=job.document_id, stage="ocr")
             parse_started_at = monotonic()
             parse_started_ts = utc_timestamp()
             with timeline.step("parse_document_assets", job_id=job.id, document_id=job.document_id):
@@ -163,6 +165,7 @@ def run_pipeline(job_id: int) -> None:
                     job_id=job.id,
                 )
             if isinstance(analysis_diag, dict):
+                analysis_diag["provider"] = settings.llm_provider_normalized
                 analysis_diag["parse_timing"] = {
                     "parse_total_seconds": round(parse_seconds, 4),
                     "started_at": parse_started_ts,

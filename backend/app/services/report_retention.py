@@ -13,13 +13,14 @@ from sqlmodel import Session, select
 
 from app.core.config import settings
 from app.db.models import Asset, Chunk, Discrepancy, Document, Finding, Job, JobStatus, Report
+from app.services.report_citation import complete_citation, publication_line
 from app.services.storage import document_dir
 
 
 _SAVED_INDEX_VERSION = 1
 _MAX_LIVE_REPORTS = 10
 _CONFIDENCE_TEXT_RE = re.compile(
-    r"\s*(?:\((?:model\s+)?confidence[:\s]*\d{1,3}(?:\.\d+)?%?\)|(?:model\s+)?confidence[:\s]+\d{1,3}(?:\.\d+)?%|\(\d{1,3}(?:\.\d+)?%\))\s*",
+    r"\s*(?:\((?:model\s+)?confidence[:\s]*\d{1,3}(?:\.\d+)?%?\)|(?:model\s+)?confidence[:\s]+\d{1,3}(?:\.\d+)?%|(?<=[.!?])\s+\(\d{1,3}(?:\.\d+)?%\)$)\s*",
     re.IGNORECASE,
 )
 
@@ -41,6 +42,7 @@ def save_report_export(session: Session, document_id: int) -> Path:
     discrepancies = session.exec(select(Discrepancy).where(Discrepancy.document_id == document_id)).all()
 
     summary_json, summary_version = _parse_summary_payload(report.payload)
+    complete_citation(session, document, summary_json)
     now = datetime.utcnow()
     payload = {
         "document": _model_dump(document),
@@ -307,26 +309,39 @@ def _next_available_stem(doc_dir: Path, base_stem: str) -> str:
     return candidate
 
 
+def _sample_notes(summary: dict[str, Any]) -> list[str]:
+    executive = summary.get("executive_report")
+    if not isinstance(executive, dict):
+        return []
+    return [
+        f"{item['group']} — {item['count']}"
+        for row in executive.get("sections", []) if isinstance(row, dict) and row.get("section") == "methods"
+        for item in row.get("sample_details", []) if isinstance(item, dict)
+        and item.get("group") and item.get("count") and item.get("anchor")
+    ]
+
+
 def _render_saved_markdown(payload: dict[str, Any]) -> str:
     summary_json = payload.get("summary_json") if isinstance(payload.get("summary_json"), dict) else {}
     meta = summary_json.get("paper_meta", {}) if isinstance(summary_json, dict) else {}
     title = str(meta.get("title") or payload.get("document", {}).get("title") or "Paper Report").strip()
     lines: list[str] = [f"# {title}", ""]
 
-    journal = str(meta.get("journal") or "").strip()
-    date = str(meta.get("date") or "").strip()
     authors = meta.get("authors", [])
-    if journal:
-        lines.append(f"- Journal: {journal}")
-    if date:
-        lines.append(f"- Date: {date}")
     if isinstance(authors, list) and authors:
-        lines.append(f"- Authors: {', '.join(str(item) for item in authors[:12])}")
+        lines.extend([", ".join(str(item) for item in authors), ""])
+    publication = publication_line(meta)
+    if publication:
+        lines.append(publication)
     lines.append("")
 
     executive = _strip_confidence_text(str(summary_json.get("executive_summary") or "").strip())
     if executive:
         lines.extend(["## Executive Summary", "", executive, ""])
+        lines.extend(f"- {note}" for note in _sample_notes(summary_json))
+        for term in summary_json.get("definitions") or []:
+            if isinstance(term, dict) and term.get("term") and term.get("explanation"):
+                lines.append(f"- **{term['term']}** — {term['explanation']}")
 
     sections = summary_json.get("sections", {}) if isinstance(summary_json, dict) else {}
     for section_key in ("introduction", "methods", "results", "discussion", "conclusion"):
@@ -370,14 +385,21 @@ def _render_saved_html(payload: dict[str, Any]) -> str:
         "</head><body>",
         f"<h1>{esc(title)}</h1>",
     ]
-    journal = str(meta.get("journal") or "").strip()
-    date = str(meta.get("date") or "").strip()
-    if journal or date:
-        html_parts.append(f"<small>{esc(' | '.join(part for part in [journal, date] if part))}</small>")
+    authors = meta.get("authors", [])
+    if isinstance(authors, list) and authors:
+        html_parts.append(f"<p>{', '.join(esc(author) for author in authors)}</p>")
+    publication = publication_line(meta)
+    if publication:
+        html_parts.append(f"<small>{esc(publication)}</small>")
 
     if executive:
         executive_html = "<br/>".join(esc(part) for part in executive.split("\n"))
-        html_parts.append(f"<section><h2>Executive Summary</h2><p>{executive_html}</p></section>")
+        html_parts.append(f"<section><h2>Executive Summary</h2><p>{executive_html}</p>")
+        html_parts.extend(f"<p>{esc(note)}</p>" for note in _sample_notes(summary_json))
+        for term in summary_json.get("definitions") or []:
+            if isinstance(term, dict) and term.get("term") and term.get("explanation"):
+                html_parts.append(f"<p><b>{esc(term['term'])}</b> — {esc(term['explanation'])}</p>")
+        html_parts.append("</section>")
 
     for section_key in ("introduction", "methods", "results", "discussion", "conclusion"):
         block = sections.get(section_key) if isinstance(sections, dict) else None

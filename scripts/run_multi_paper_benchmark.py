@@ -75,7 +75,9 @@ def _load_script_module(path: Path, module_name: str) -> Any:
     return module
 
 
-def validate_manifest(manifest: dict[str, Any], *, root: Path = ROOT) -> tuple[list[str], list[str]]:
+def validate_manifest(
+    manifest: dict[str, Any], *, root: Path = ROOT, require_pdfs: bool = True
+) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     if int(manifest.get("schema_version", 0) or 0) != 1:
@@ -98,8 +100,11 @@ def validate_manifest(manifest: dict[str, Any], *, root: Path = ROOT) -> tuple[l
             errors.append(f"duplicate case id: {case_id}")
         seen.add(case_id)
 
-        pdf_path = _resolve_path(str(raw_case.get("pdf") or ""), root=root)
-        if not pdf_path.exists():
+        pdf_name = str(raw_case.get("pdf") or "").strip()
+        pdf_path = _resolve_path(pdf_name, root=root)
+        if not pdf_name or pdf_path.suffix.lower() != ".pdf":
+            errors.append(f"{case_id}: expected a PDF path")
+        elif require_pdfs and not pdf_path.is_file():
             errors.append(f"{case_id}: PDF not found: {pdf_path}")
 
         gold_standard_path = _case_gold_standard_path(raw_case)
@@ -124,6 +129,8 @@ def validate_manifest(manifest: dict[str, Any], *, root: Path = ROOT) -> tuple[l
             else:
                 if str(gold_payload.get("case_id") or "") != case_id:
                     errors.append(f"{case_id}: gold_standard case_id mismatch in {gold_standard_path}")
+                if str(gold_payload.get("source_pdf") or "") != pdf_name:
+                    errors.append(f"{case_id}: gold_standard source_pdf mismatch in {gold_standard_path}")
 
         scoring = str(raw_case.get("scoring") or "").strip()
         reference_path = _case_reference_path(raw_case)
@@ -599,6 +606,8 @@ def main() -> int:
     parser.add_argument("--include-unscored", action="store_true", help="Include diagnostic-coverage cases without reference markdown.")
     parser.add_argument("--list", action="store_true", help="List selected cases and exit.")
     parser.add_argument("--validate-only", action="store_true", help="Validate manifest and selected cases without executing.")
+    parser.add_argument("--fixtures-only", action="store_true",
+                        help="With --validate-only, check tracked references and gold mappings without local PDFs.")
     parser.add_argument("--execute", action="store_true", help="Execute reference-scored cases.")
     parser.add_argument("--summary-json", default="", help="Optional path for benchmark summary JSON.")
     parser.add_argument("--python", default="", help="Python executable for child compare runs.")
@@ -613,12 +622,16 @@ def main() -> int:
     parser.add_argument("--timeout-per-case", type=float, default=1800.0, help="Seconds before a benchmark child run is failed as timed out.")
     parser.add_argument("--allow-diagnostic-tier-gap", action="store_true", help="Warn instead of failing when a benchmark tier is underfilled.")
     args = parser.parse_args()
+    if args.fixtures_only and (not args.validate_only or args.execute):
+        parser.error("--fixtures-only requires --validate-only and cannot be used with --execute")
 
     manifest_path = Path(args.manifest).expanduser()
     if not manifest_path.is_absolute():
         manifest_path = ROOT / manifest_path
     manifest = _read_json(manifest_path)
-    errors, warnings = validate_manifest(manifest)
+    errors, warnings = validate_manifest(manifest, require_pdfs=not args.fixtures_only)
+    if args.fixtures_only:
+        warnings.append("Checked fixture metadata only. Local PDF availability was not checked.")
     selected = select_cases(
         manifest,
         tier=args.tier,

@@ -235,6 +235,13 @@ def test_modality_heartbeat_message_names_active_stages_and_elapsed_time() -> No
     assert message == "Still analyzing figure, text with local model/runtime (2 min elapsed)"
 
 
+def test_hosted_modality_heartbeat_identifies_openai(monkeypatch) -> None:
+    monkeypatch.setattr(runner.settings, "llm_provider", "openai")
+    monkeypatch.setattr(runner.settings, "openai_api_calls_enabled", True)
+    message = runner._modality_heartbeat_message(["text"], elapsed_seconds=125)
+    assert message == "Still analyzing text with OpenAI (2 min elapsed)"
+
+
 def test_modality_stage_heartbeat_progress_stays_inside_stage_range() -> None:
     early = runner._modality_stage_heartbeat_progress(  # noqa: SLF001 - progress contract coverage
         0.56,

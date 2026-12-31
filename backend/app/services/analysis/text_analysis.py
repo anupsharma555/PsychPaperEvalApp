@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from time import monotonic
 from typing import Any
 
 from app.core.config import settings
 from app.services.analysis.llm import chat_text_fast
-from app.services.analysis.prompts import TEXT_ANALYSIS_SYSTEM
+from app.services.analysis.prompts import HOSTED_TEXT_SYSTEM, TEXT_ANALYSIS_SYSTEM
 from app.services.analysis.utils import (
     add_source_excerpts_to_packets,
     extract_json,
@@ -351,6 +353,50 @@ def _chunk_section_counts(chunks: list[dict[str, Any]]) -> dict[str, int]:
     return {section: count for section, count in counts.items() if count}
 
 
+def _run_text_batches(
+    batches: list[list[str]], *, max_chars: int
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    def analyze_batch(index: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        batch = batches[index]
+        prompt = _text_analysis_prompt(batch, max_chars=max_chars)
+        started = monotonic()
+        system = HOSTED_TEXT_SYSTEM if settings.llm_provider_normalized == "openai" else TEXT_ANALYSIS_SYSTEM
+        response = chat_text_fast(prompt, system=system)
+        details = {
+            "batch_index": index + 1,
+            "prompt_chars": len(prompt),
+            "prompt_blocks": len(batch),
+            "duration_seconds": round(monotonic() - started, 4),
+            **_batch_anchor_summary(batch),
+        }
+        return _normalize_llm_payload(extract_json(response)), details
+
+    if settings.llm_provider_normalized != "openai" or len(batches) < 2:
+        return [analyze_batch(index) for index in range(len(batches))]
+
+    # Keep at most three paid calls outstanding. Check every completed call for
+    # errors before refilling slots, and retain source order regardless of latency.
+    limit = 3
+    results = {}
+    pending = {}
+    next_index = 0
+    with ThreadPoolExecutor(max_workers=limit) as pool:
+        try:
+            while next_index < len(batches) or pending:
+                while next_index < len(batches) and len(pending) < limit:
+                    future = pool.submit(copy_context().run, analyze_batch, next_index)
+                    pending[future] = next_index
+                    next_index += 1
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index = pending.pop(future)
+                    results[index] = future.result()
+        finally:
+            for future in pending:
+                future.cancel()
+    return [results[index] for index in range(len(batches))]
+
+
 def analyze_text(chunks: list[dict[str, Any]], *, force_llm_enabled: bool | None = None) -> dict[str, Any]:
     max_chars = min(settings.analysis_max_text_chars, max_chars_for_ctx(settings.llm_n_ctx))
     if settings.llm_provider_normalized == "openai":
@@ -393,52 +439,36 @@ def analyze_text(chunks: list[dict[str, Any]], *, force_llm_enabled: bool | None
         diagnostics["llm_input_chunks"] = len(llm_chunks)
 
     if llm_enabled:
+        batches: list[list[str]] = []
         batch: list[str] = []
         batch_len = 0
-
-        def flush_batch() -> None:
-            nonlocal batch, batch_len, raw_findings, raw_claims, raw_packets
-            if not batch:
-                return
-            prompt = _text_analysis_prompt(batch, max_chars=max_chars)
-            batch_index = int(diagnostics["llm_batches"]) + 1
-            prompt_chars = len(prompt)
-            prompt_blocks = len(batch)
-            diagnostics["llm_batches"] = batch_index
-            diagnostics["llm_prompt_chars"].append(prompt_chars)
-            diagnostics["llm_prompt_blocks"].append(prompt_blocks)
-            started = monotonic()
-            response = chat_text_fast(prompt, system=TEXT_ANALYSIS_SYSTEM)
-            elapsed_seconds = round(monotonic() - started, 4)
-            diagnostics["llm_batch_seconds"].append(elapsed_seconds)
-            diagnostics["llm_batch_details"].append(
-                {
-                    "batch_index": batch_index,
-                    "prompt_chars": prompt_chars,
-                    "prompt_blocks": prompt_blocks,
-                    "duration_seconds": elapsed_seconds,
-                    **_batch_anchor_summary(batch),
-                }
-            )
-            data = _normalize_llm_payload(extract_json(response))
-            raw_findings.extend(data.get("findings", []))
-            raw_claims.extend(data.get("claims", []))
-            raw_packets.extend(add_source_excerpts_to_packets(data.get("evidence_packets", []), anchor_excerpts))
-            batch = []
-            batch_len = 0
-
         for chunk in llm_chunks:
             text = chunk.get("content", "")
             anchor = chunk.get("anchor", "unknown")
             if not text:
                 continue
             snippet = f"[{anchor}]\n{text}"
-            if batch_len + len(snippet) + len(_text_prompt_prefix()) > max_chars and batch:
-                flush_batch()
+            if batch_len + len(snippet) + 2 + len(_text_prompt_prefix()) > max_chars and batch:
+                batches.append(batch)
+                batch = []
+                batch_len = 0
+            if batch:
+                batch_len += 2  # blank line between source blocks
             batch.append(snippet)
             batch_len += len(snippet)
 
-        flush_batch()
+        if batch:
+            batches.append(batch)
+
+        diagnostics["llm_batches"] = len(batches)
+        for data, details in _run_text_batches(batches, max_chars=max_chars):
+            diagnostics["llm_prompt_chars"].append(details["prompt_chars"])
+            diagnostics["llm_prompt_blocks"].append(details["prompt_blocks"])
+            diagnostics["llm_batch_seconds"].append(details["duration_seconds"])
+            diagnostics["llm_batch_details"].append(details)
+            raw_findings.extend(data.get("findings", []))
+            raw_claims.extend(data.get("claims", []))
+            raw_packets.extend(add_source_excerpts_to_packets(data.get("evidence_packets", []), anchor_excerpts))
 
     packet_inputs = list(raw_packets)
     for finding in raw_findings:

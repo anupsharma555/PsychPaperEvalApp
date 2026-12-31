@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUN_APP_PATH = PROJECT_ROOT / "scripts" / "run_app.py"
@@ -23,6 +25,9 @@ def test_run_app_defaults_backend_to_local_provider() -> None:
     env = run_app._backend_env({"LLM_PROVIDER": "openai"})  # noqa: SLF001 - launch contract coverage
 
     assert env["LLM_PROVIDER"] == "local"
+    assert env["OPENAI_API_CALLS_ENABLED"] == "false"
+    assert env["PSYCHPAPER_OPENAI_API_KEY"] == ""
+    assert env["OPENAI_API_KEY"] == ""
     assert env["PAPER_EVAL_ROOT"] == str(PROJECT_ROOT)
     assert env["PYTHONFAULTHANDLER"] == "1"
 
@@ -67,28 +72,20 @@ def test_run_app_can_explicitly_launch_local_provider() -> None:
     assert env["LLM_PROVIDER"] == "local"
 
 
-def test_run_app_can_explicitly_launch_openai_provider() -> None:
+@pytest.mark.parametrize("mode", ["auto", "openai"])
+def test_project_provider_never_forwards_shell_keys(mode) -> None:
+    run_app = _load_run_app_module()
+    env = run_app._backend_env({"OPENAI_API_KEY": "wrong", "PSYCHPAPER_OPENAI_API_KEY": "wrong"}, provider=mode)
+    assert env["LLM_PROVIDER"] == mode
+    assert env["OPENAI_API_CALLS_ENABLED"] == "true"
+    assert env["OPENAI_API_KEY"] == env["PSYCHPAPER_OPENAI_API_KEY"] == ""
+
+
+def test_run_app_rejects_environment_provider_passthrough() -> None:
     run_app = _load_run_app_module()
 
-    env = run_app._backend_env({}, provider="openai")  # noqa: SLF001 - launch contract coverage
-
-    assert env["LLM_PROVIDER"] == "openai"
-
-
-def test_run_app_env_mode_preserves_environment_provider() -> None:
-    run_app = _load_run_app_module()
-
-    env = run_app._backend_env({"LLM_PROVIDER": "openai"}, provider="env")  # noqa: SLF001
-
-    assert env["LLM_PROVIDER"] == "openai"
-
-
-def test_run_app_env_mode_defaults_to_local_when_unset() -> None:
-    run_app = _load_run_app_module()
-
-    env = run_app._backend_env({}, provider="env")  # noqa: SLF001 - launch contract coverage
-
-    assert env["LLM_PROVIDER"] == "local"
+    with pytest.raises(ValueError, match="Unsupported LLM provider mode"):
+        run_app._backend_env({"LLM_PROVIDER": "openai"}, provider="env")  # noqa: SLF001
 
 
 def test_api_only_launcher_does_not_start_frontend_or_browser_by_default() -> None:
@@ -105,10 +102,12 @@ def test_api_only_launcher_does_not_start_frontend_or_browser_by_default() -> No
     assert "subprocess.Popen([\"open\", frontend_url]" in browser_block
 
 
-def test_run_app_does_not_claim_already_ready_grobid(monkeypatch) -> None:
+def test_run_app_adopts_already_ready_grobid_by_default(monkeypatch) -> None:
     run_app = _load_run_app_module()
     events: list[tuple[str, dict]] = []
 
+    monkeypatch.delenv("PAPER_EVAL_STOP_GROBID_ON_EXIT", raising=False)
+    monkeypatch.delenv("PAPER_EVAL_ADOPT_RUNNING_GROBID_ON_EXIT", raising=False)
     monkeypatch.setattr(run_app, "_manage_grobid_enabled", lambda: True)
     monkeypatch.setattr(run_app, "_grobid_host_port", lambda: "8070")
     monkeypatch.setattr(run_app, "_grobid_health_url", lambda: "http://localhost:8070/api/isalive")
@@ -118,10 +117,24 @@ def test_run_app_does_not_claim_already_ready_grobid(monkeypatch) -> None:
     monkeypatch.setattr(run_app, "_find_adoptable_grobid_container", lambda *_args, **_kwargs: "papereval-grobid")
     monkeypatch.setattr(run_app, "_log_lifecycle", lambda event, details=None: events.append((event, details or {})))
 
-    assert run_app._start_grobid_container() is None  # noqa: SLF001
+    assert run_app._start_grobid_container() == "papereval-grobid"  # noqa: SLF001
     assert events == [
-        ("grobid_already_ready", {"container": "papereval-grobid", "url": "http://localhost:8070"})
+        (
+            "grobid_already_ready",
+            {"container": "papereval-grobid", "url": "http://localhost:8070", "adopted_on_exit": True},
+        )
     ]
+
+
+def test_existing_shared_grobid_requires_explicit_adoption(monkeypatch) -> None:
+    run_app = _load_run_app_module()
+    monkeypatch.delenv("PAPER_EVAL_ADOPT_RUNNING_GROBID_ON_EXIT", raising=False)
+    monkeypatch.setenv("PAPER_EVAL_STOP_GROBID_ON_EXIT", "true")
+    assert not run_app._should_adopt_running_grobid_on_exit("grobid")
+    monkeypatch.setenv("PAPER_EVAL_ADOPT_RUNNING_GROBID_ON_EXIT", "true")
+    assert run_app._should_adopt_running_grobid_on_exit("grobid")
+    monkeypatch.setenv("PAPER_EVAL_STOP_GROBID_ON_EXIT", "false")
+    assert not run_app._should_adopt_running_grobid_on_exit("grobid")
 
 
 def test_run_app_claims_new_grobid_container(monkeypatch) -> None:
@@ -176,11 +189,12 @@ def test_run_app_can_leave_grobid_running_when_configured(monkeypatch) -> None:
     ]
 
 
-def test_run_app_does_not_claim_existing_grobid_by_default(monkeypatch) -> None:
+def test_run_app_can_decline_existing_grobid_adoption(monkeypatch) -> None:
     run_app = _load_run_app_module()
     events: list[tuple[str, dict]] = []
 
     monkeypatch.delenv("PAPER_EVAL_STOP_GROBID_ON_EXIT", raising=False)
+    monkeypatch.setenv("PAPER_EVAL_ADOPT_RUNNING_GROBID_ON_EXIT", "false")
     monkeypatch.setattr(run_app, "_manage_grobid_enabled", lambda: True)
     monkeypatch.setattr(run_app, "_grobid_host_port", lambda: "8070")
     monkeypatch.setattr(run_app, "_grobid_health_url", lambda: "http://localhost:8070/api/isalive")
@@ -192,7 +206,10 @@ def test_run_app_does_not_claim_existing_grobid_by_default(monkeypatch) -> None:
 
     assert run_app._start_grobid_container() is None  # noqa: SLF001
     assert events == [
-        ("grobid_already_ready", {"container": "papereval-grobid", "url": "http://localhost:8070"})
+        (
+            "grobid_already_ready",
+            {"container": "papereval-grobid", "url": "http://localhost:8070", "adopted_on_exit": False},
+        )
     ]
 
 

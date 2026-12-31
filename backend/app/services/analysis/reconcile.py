@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import multiprocessing as mp
-from queue import Empty as QueueEmpty
 import re
 from typing import Any
 
@@ -15,6 +13,7 @@ from app.services.analysis.utils import (
     extract_refs_from_text,
     max_chars_for_ctx,
 )
+from app.services.analysis.worker import run_worker
 
 POSITIVE_WORDS = {"increase", "improve", "higher", "reduction", "benefit", "better", "positive", "significant"}
 NEGATIVE_WORDS = {"decrease", "worse", "lower", "null", "no effect", "negative", "nonsignificant"}
@@ -369,43 +368,23 @@ def _reconcile_prompt_text(payload: dict[str, Any], *, max_chars: int) -> str:
     return prefix + body
 
 
-def _llm_reconcile_worker(prompt: str, out_queue: Any) -> None:
-    try:
-        response = chat_text_deep(prompt, system=RECONCILE_SYSTEM)
-        out_queue.put({"ok": True, "data": extract_json(response)})
-    except Exception as exc:
-        out_queue.put({"ok": False, "error": str(exc)})
+def _llm_reconcile_worker(prompt: str) -> dict[str, Any]:
+    return {"ok": True, "data": extract_json(chat_text_deep(prompt, system=RECONCILE_SYSTEM))}
 
 
 def _run_reconcile_prompt(prompt: str) -> Any:
     guard_enabled = bool(settings.analysis_narrative_overrides_subprocess_guard_enabled)
     timeout_seconds = max(15, int(settings.analysis_narrative_overrides_subprocess_timeout_sec or 0))
-    if not guard_enabled:
+    if not guard_enabled or settings.llm_provider_normalized == "openai":
         try:
             response = chat_text_deep(prompt, system=RECONCILE_SYSTEM)
             return extract_json(response)
         except Exception:
+            if settings.llm_provider_normalized == "openai":
+                raise
             return {}
 
-    context = mp.get_context("spawn")
-    out_queue = context.Queue(maxsize=1)
-    proc = context.Process(target=_llm_reconcile_worker, args=(prompt, out_queue))
-    proc.start()
-    proc.join(timeout_seconds)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join(5)
-        return {}
-    if int(proc.exitcode or 0) != 0:
-        return {}
-    try:
-        payload = out_queue.get_nowait()
-    except QueueEmpty:
-        return {}
-    except Exception:
-        return {}
-    if not isinstance(payload, dict) or not payload.get("ok"):
-        return {}
+    payload = run_worker(_llm_reconcile_worker, prompt, timeout_seconds=timeout_seconds).payload
     return payload.get("data", {})
 
 

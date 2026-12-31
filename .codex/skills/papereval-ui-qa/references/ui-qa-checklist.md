@@ -30,10 +30,26 @@ The bundled helper does not start servers:
 - Launch/readiness: backend card, model card, GROBID card, processing state, connection banner, and disabled/enabled workflow controls.
 - Source selection: URL, DOI, upload, main PDF and supplements, validation messaging.
 - Queue/job progress: queued, running, completed, failed, progress text, stale run recovery.
-- Report display: executive summary, sections, findings, diagnostics, coverage, cost/model usage, and timing.
-- Diagnostics/logs: runtime status, GROBID health, provider readiness, local GPU/CPU fallback state, OpenAI cost fields, and open logs behavior.
-- Error recovery: blocked fetch, missing PDF, OpenAI budget or call failure, parser failure, invalid report.
+- Report display: executive summary, sections, findings, diagnostics, coverage, actual provider usage, and timing.
+- Diagnostics/logs: runtime status, GROBID health, local provider readiness, local GPU/CPU fallback state, and open logs behavior.
+- Error recovery: blocked fetch, missing PDF, local model/runtime failure, parser failure, invalid report.
 - Responsive layout: desktop and narrow viewport, no overlapping text, no hidden critical controls.
+
+## Report selection and citation
+
+Build the shared UI and use a fresh Playwright CLI session from the repository root. These simulated responses test selection, failure, retry and delayed network replies without submitting a paper. The simulated 503 and missing job are intentional. Close the test session before real app checks.
+
+```sh
+npm --prefix desktop_ui run build
+playwright-cli --session=paper-selection open about:blank
+playwright-cli --session=paper-selection run-code --filename=desktop_ui/tests/report-selection.js
+playwright-cli --session=paper-selection close
+```
+
+- Watch a selected job finish without pressing Load. Verify the job and document IDs, citation, report status and enabled actions. A finished job can still have a failed report.
+- Switch jobs during loading. A late response must not replace the selection. Only an explicit detailed link should open the reader automatically.
+- Compare title, byline and journal or preprint version to page one in both views. Expand long author lists, zoom the reader and check a narrow window. Check saved files separately.
+- Test an Alfred deep link with the desktop closed when relevant. Use `scripts/quick_report.py --dry-run` with a synthetic source first. A hosted workflow must visibly disclose sharing and be built with `--allow-openai`.
 
 ## Runtime Status Checks
 
@@ -46,8 +62,9 @@ curl -fsS http://127.0.0.1:8000/api/status
 Confirm the UI does not contradict the API for:
 
 - `provider` and model readiness.
+- `openai_api_key_configured` is false for local runs and true for configured OpenAI runs.
 - `local_gpu_mode`, including `gpu_preferred`, `gpu_active`, `cpu_fallback`, or blocked local runtime messaging.
-- `grobid.ready` and the displayed GROBID card.
+- `grobid.parser` and the parser label. Native mode does not depend on Docker. Check `grobid.ready` for GROBID only.
 - `processing.running`, inflight count, and workflow action enablement.
 - recent events for startup, retry backend, local GPU fallback, or shutdown.
 

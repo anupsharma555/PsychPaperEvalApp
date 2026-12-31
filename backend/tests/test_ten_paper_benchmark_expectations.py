@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import csv
+from pathlib import Path
+
+import pytest
 
 from app.services.benchmark_expectations import (
     PROJECT_ROOT,
@@ -10,12 +13,33 @@ from app.services.benchmark_expectations import (
 )
 
 
-def test_ten_paper_expectation_fixture_is_valid() -> None:
+@pytest.fixture
+def corpus_root(tmp_path: Path) -> Path:
+    # The PDFs are local-only. This validator checks existence, not PDF contents.
+    assets = tmp_path / "test"
+    assets.mkdir()
+    for row in _metadata_rows():
+        filename = row["pdf_file"]
+        assert Path(filename).name == filename and filename.endswith(".pdf")
+        (assets / filename).touch(exist_ok=False)
+    return tmp_path
+
+
+def test_ten_paper_expectation_fixture_is_valid(corpus_root: Path) -> None:
     payload = load_benchmark_expectations()
 
-    errors = collect_benchmark_expectation_errors(payload)
+    errors = collect_benchmark_expectation_errors(payload, project_root=corpus_root)
 
     assert errors == []
+
+
+def test_expectations_report_every_missing_pdf(tmp_path: Path) -> None:
+    payload = load_benchmark_expectations()
+
+    assert collect_benchmark_expectation_errors(payload, project_root=tmp_path) == [
+        f"cases[{index}].pdf_file does not exist: {case['pdf_file']}"
+        for index, case in enumerate(payload["cases"])
+    ]
 
 
 def test_ten_paper_expectations_cover_metadata_corpus() -> None:
@@ -49,7 +73,7 @@ def test_expectations_define_parser_thresholds_and_section_boundaries() -> None:
             assert floors["table_ref_recall"] == 1.0
 
 
-def test_source_manifest_expectations_point_to_primary_pdf_assets() -> None:
+def test_source_manifest_expectations_point_to_primary_pdf_assets(corpus_root: Path) -> None:
     payload = load_benchmark_expectations()
 
     for case in payload["cases"]:
@@ -58,7 +82,7 @@ def test_source_manifest_expectations_point_to_primary_pdf_assets() -> None:
         assert source["selected_assets_min"] >= 1
         assert source["expected_primary_asset"] == case["pdf_file"]
         assert "file" in source["source_type_one_of"]
-        assert (PROJECT_ROOT / source["expected_primary_asset"]).is_file()
+        assert (corpus_root / source["expected_primary_asset"]).is_file()
 
 
 def test_failure_mode_metadata_distinguishes_benchmark_layers() -> None:

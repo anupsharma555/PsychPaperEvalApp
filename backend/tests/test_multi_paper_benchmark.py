@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = PROJECT_ROOT / "scripts" / "run_multi_paper_benchmark.py"
@@ -35,7 +37,7 @@ def test_multi_paper_manifest_is_valid_and_has_release_depth() -> None:
     runner = _load_runner_module()
     manifest = runner._read_json(MANIFEST_PATH)
 
-    errors, warnings = runner.validate_manifest(manifest, root=PROJECT_ROOT)
+    errors, warnings = runner.validate_manifest(manifest, root=PROJECT_ROOT, require_pdfs=False)
     assert errors == []
     assert warnings == []
 
@@ -49,6 +51,25 @@ def test_multi_paper_manifest_is_valid_and_has_release_depth() -> None:
     assert any(case["scoring"] == "reference_comparison" for case in smoke)
     assert any(case["reference_status"] == "needed" for case in release)
     assert any(gap["id"] == "supplement_heavy_reference_case" for gap in manifest["known_gaps"])
+
+
+def test_manifest_distinguishes_missing_local_papers_from_invalid_source_mapping(tmp_path) -> None:
+    runner = _load_runner_module()
+    manifest = runner._read_json(MANIFEST_PATH)
+    manifest["cases"] = manifest["cases"][:1]
+    assert any("PDF not found" in e for e in runner.validate_manifest(manifest, root=tmp_path)[0])
+    assert runner.validate_manifest(manifest, root=tmp_path, require_pdfs=False)[0] == []
+    manifest["cases"][0]["pdf"] = "test/other.pdf"
+    errors, _ = runner.validate_manifest(manifest, root=tmp_path, require_pdfs=False)
+    assert any("source_pdf mismatch" in e for e in errors)
+
+
+def test_fixture_validation_cannot_be_used_for_execution(monkeypatch) -> None:
+    runner = _load_runner_module()
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--validate-only", "--fixtures-only", "--execute"])
+    with pytest.raises(SystemExit) as error:
+        runner.main()
+    assert error.value.code == 2
 
 
 def test_every_manifest_case_has_one_valid_gold_standard() -> None:

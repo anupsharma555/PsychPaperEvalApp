@@ -5,8 +5,8 @@
   "non_goals": [
     "Replace backend unit tests, parser tests, API tests, or desktop smoke tests.",
     "Treat diagnostic-coverage cases as release gates before reviewed reference markdown exists.",
-    "Run live model, provider, or API work without explicit benchmark execution intent.",
-    "Commit private PDFs, secrets, runtime databases, OpenAI ledgers, or full proprietary paper text."
+    "Run OpenAI API work for paper runs, testing, or evals. Benchmark execution uses the local model only.",
+    "Commit private PDFs, secrets, runtime databases, or full proprietary paper text."
   ],
   "processing_stages": [
     "source_ingestion",
@@ -71,13 +71,13 @@
       "severity": "critical"
     },
     {
-      "id": "cost_caps_visible",
-      "description": "OpenAI runs must expose estimated cost/tokens and respect configured run/day/call/output caps.",
+      "id": "local_runtime_caps_visible",
+      "description": "Local-model runs must expose runtime/token diagnostics where available and respect configured local caps.",
       "severity": "critical"
     },
     {
       "id": "no_private_artifact_commit",
-      "description": "Benchmark artifacts must not commit private PDFs, secrets, runtime databases, OpenAI ledgers, or full proprietary paper text.",
+      "description": "Benchmark artifacts must not commit private PDFs, secrets, runtime databases, or full proprietary paper text.",
       "severity": "critical"
     }
   ],
@@ -174,14 +174,14 @@
       "evidence": [
         "run_timeline.json",
         "analysis_diagnostics.json",
-        "openai_usage summary",
+        "model usage summary",
         "error.log",
         "backend status API"
       ],
       "acceptance": [
         "Stage timings are present.",
         "Provider/model mode is visible.",
-        "OpenAI cost and token estimates are present when applicable.",
+        "Runtime and token diagnostics are present when available.",
         "Failures are explicit and actionable."
       ]
     },

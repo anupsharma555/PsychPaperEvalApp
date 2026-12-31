@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import json
-from functools import lru_cache
 import os
 from pathlib import Path
 import re
@@ -19,6 +18,7 @@ from sqlmodel import Session, select
 
 from app.db.models import Asset, Chunk, Document
 from app.services.analysis.media_cleaning import clean_figure_caption
+from app.services.analysis.ocr import OCRResult, recognize_image, tesseract_path
 from app.services.analysis.section_ledger import apply_section_boundary_ledger_to_session
 from app.services.analysis.utils import extract_refs_from_text
 from app.services.storage import artifacts_dir
@@ -86,7 +86,7 @@ TEXT_EXTS = {".txt"}
 HTML_EXTS = {".html", ".htm", ".xhtml"}
 DOCLING_DIRECT_EXTS = {".pdf", ".docx", ".doc", ".pptx", ".ppt", ".rtf", ".md", ".xml", ".html", ".htm", ".xhtml"}
 PARSER_REUSE_MANIFEST = "parser_reuse_manifest.json"
-PARSER_SIGNATURE_VERSION = 1
+PARSER_SIGNATURE_VERSION = 4
 
 
 
@@ -461,6 +461,11 @@ def _parser_settings_signature() -> dict[str, Any]:
         "docling_ocr_lang": str(settings.docling_ocr_lang),
         "docling_extract_figures": bool(settings.docling_extract_figures),
         "docling_table_structure_enabled": bool(settings.docling_table_structure_enabled),
+        "ocr_engine": settings.ocr_engine,
+        "ocr_review_model": settings.openai_ocr_model if settings.llm_provider_normalized == "openai" else None,
+        "ocr_review_limit": settings.openai_max_ocr_calls_per_run if settings.llm_provider_normalized == "openai" else 0,
+        "ocr_max_pages": settings.ocr_max_pages,
+        "tesseract_available": bool(tesseract_path()),
         "doctr_enabled": bool(settings.doctr_enabled),
         "doctr_det_arch": str(settings.doctr_det_arch),
         "doctr_reco_arch": str(settings.doctr_reco_arch),
@@ -804,8 +809,14 @@ def _parse_pdf_asset(
 ) -> dict[str, int]:
     parse_path, cleanup = _coerce_pdf_path(path)
     try:
-        if settings.parser_engine == "validated":
-            return parse_pdf_validated(session, document_id, asset, parse_path, counts)
+        if settings.parser_engine in {"validated", "native"}:
+            # A scan can fail after several readable pages. A skipped
+            # supplement must not leave their chunks for the next commit.
+            try:
+                return parse_pdf_validated(session, document_id, asset, parse_path, counts.copy())
+            except Exception:
+                session.rollback()
+                raise
         return _parse_with_docling(session, document_id, asset, parse_path, counts)
     finally:
         if cleanup:
@@ -1257,14 +1268,16 @@ def _parse_image_file(
     path: Path,
     anchor_prefix: str = "",
 ) -> int:
-    ocr_text = _ocr_image(path)
+    ocr = _ocr_image(path)
+    ocr_text = ocr.text(settings.figure_ocr_max_chars)
     refs = extract_refs_from_text(f"{path.stem} {ocr_text}")
     meta = {
         "path": str(path),
         "asset_kind": asset.kind,
         "source": "image_file",
         "figure_refs": sorted(refs),
-        "ocr_source": "easyocr" if ocr_text else None,
+        "ocr_source": ocr.source if ocr_text else None,
+        "ocr_review": ocr.review,
         "quality_flags": [],
     }
     if ocr_text:
@@ -1468,7 +1481,8 @@ def _parse_with_docling(
                 image_path = fig_dir / f"figure_{asset.id}_{idx}.png"
                 image.save(image_path, "PNG")
                 caption = getattr(item, "caption", None)
-                ocr_text = _ocr_image(image_path)
+                ocr = _ocr_image(image_path)
+                ocr_text = ocr.text(settings.figure_ocr_max_chars)
                 refs = extract_refs_from_text(f"{caption or ''} {ocr_text or ''}")
                 meta_obj = {
                     "path": str(image_path),
@@ -1484,7 +1498,8 @@ def _parse_with_docling(
                     "heading_level": item_heading_level if item_heading_level is not None else -1,
                     "section_anchor_token": item_section_anchor_token,
                     "figure_refs": sorted(refs),
-                    "ocr_source": "easyocr" if ocr_text else None,
+                    "ocr_source": ocr.source if ocr_text else None,
+                    "ocr_review": ocr.review,
                     "quality_flags": [],
                 }
                 if ocr_text:
@@ -1543,7 +1558,8 @@ def _extract_page_images_pdf(
             pil = page.render(scale=settings.figure_fallback_scale).to_pil()
             image_path = fig_dir / f"page_{asset.id}_{i + 1}.png"
             pil.save(image_path, "PNG")
-            ocr_text = _ocr_image(image_path)
+            ocr = _ocr_image(image_path, page=True)
+            ocr_text = ocr.text(settings.figure_ocr_max_chars)
             refs = extract_refs_from_text(f"Page {i + 1} raster {ocr_text}")
             meta_obj = {
                 "path": str(image_path),
@@ -1552,7 +1568,8 @@ def _extract_page_images_pdf(
                 "asset_kind": asset.kind,
                 "figure_refs": sorted(refs),
                 "quality_flags": ["page_raster_fallback"],
-                "ocr_source": "easyocr" if ocr_text else None,
+                "ocr_source": ocr.source if ocr_text else None,
+                "ocr_review": ocr.review,
             }
             if ocr_text:
                 meta_obj["ocr_text"] = ocr_text
@@ -1657,34 +1674,7 @@ def _safe_zip_name(member_name: str) -> str:
     return cleaned
 
 
-@lru_cache(maxsize=1)
-def _ocr_reader():
-    try:
-        import easyocr
-    except Exception:
-        return None
-    langs = [lang.strip() for lang in settings.figure_ocr_langs.split(",") if lang.strip()]
-    return easyocr.Reader(langs, gpu=False)
-
-
-def _ocr_image(path: Path) -> str:
+def _ocr_image(path: Path, *, page: bool = False) -> OCRResult:
     if not settings.figure_ocr_enabled:
-        return ""
-    reader = _ocr_reader()
-    if reader is None:
-        return ""
-    try:
-        results = reader.readtext(str(path))
-    except Exception:
-        return ""
-    # results: list of (bbox, text, confidence)
-    texts = []
-    for _bbox, text, _conf in results:
-        if text:
-            texts.append(text)
-    if not texts:
-        return ""
-    joined = " ".join(texts)
-    if len(joined) > settings.figure_ocr_max_chars:
-        joined = joined[: settings.figure_ocr_max_chars]
-    return joined
+        return OCRResult()
+    return recognize_image(path, layout="page" if page else "figure", fallback="easyocr", review=not page)

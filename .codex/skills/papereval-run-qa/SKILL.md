@@ -9,9 +9,13 @@ description: Repo-specific live paper-run QA workflow for PsychPaperEvalApp. Use
 
 Use this skill for one live paper run or a small set of recent runs. The default workflow is user-surface first: exercise the app through desktop or web as a user would, then use backend artifacts and tests diagnostically. It is not a corpus eval harness. Keep benchmark corpus scoring in `papereval-benchmark`, source-quality review in `papereval-single-paper-review`, and broad interface behavior in `papereval-ui-qa`.
 
+Use /api/status to distinguish local and OpenAI runs. Follow README.md for project-only credentials and cost limits. Use saved diagnostics for historical provider attribution. Check usable output and error counts even when the job says completed.
+
+Before a live run, check the active data directory, report count and effective REPORT_RETENTION_ENABLED. Older installations can prune complete working folders on startup or after a job. Use an isolated database and data directory for benchmarks. For a requested live-history test, ensure pruning is off, back up current history, and verify older records remain after submission.
+
 There are two valid modes:
 
-- User-surface E2E QA: default mode. Test like a user by opening the app, uploading/selecting a paper, validating input, submitting analysis, monitoring completion, loading the report, and then checking artifacts.
+- User-surface E2E QA: default mode. Test like a user by opening the app, uploading/selecting a paper, validating input, submitting analysis, monitoring completion, confirming automatic report loading, and then checking artifacts.
 - Existing-run QA: diagnostic mode. Inspect a completed or failed job/document and optionally verify the rendered report when the user names a run or asks artifact-only questions.
 
 1. Pick the run mode and target.
@@ -20,6 +24,7 @@ There are two valid modes:
    - If the user gives a document id, inspect `data/doc_<id>/artifacts/`.
    - If no target is given and the user asked to test an existing run, inspect the newest `analysis_diagnostics.json`.
    - Never assume `job_id == document_id`.
+   - Measure Submit to visible report separately from processing and synthesis. Parallel stage times overlap. Distinguish a processed job from a usable report and an estimated cost from an invoice.
    - Report both ids when available, plus the source mode (upload, DOI, URL) and final status.
 
 2. Reuse or open an app surface early when rendered review is in scope.
@@ -36,7 +41,7 @@ There are two valid modes:
    - Review `intermediate_stage_index.json` when present. It is the canonical ordered map of source manifest, parsed chunks, modality packets, audited evidence packets, synthesis inputs, retention audit, final report, and runtime diagnostics, including `llm_input_readiness` blockers.
    - Do not rerun the whole paper until the failing or missing stage is identified and a targeted fix or configuration change has been made.
    - `run_timeline.json`: pipeline step timestamps and durations.
-   - `analysis_diagnostics.json`: `analysis_timing`, `analysis_timeline`, `model_usage`, `openai_usage`, `coverage`, fallbacks, invalid-report flags.
+   - `analysis_diagnostics.json`: `analysis_timing`, `analysis_timeline`, `model_usage`, `openai_usage` if present, `coverage`, fallbacks, invalid-report flags.
    - `parse_diagnostics.json`, `parser_asset_diagnostics.json`, `source_manifest.json`: parser/source health.
    - `runtime_events.jsonl` and `lifecycle_events.jsonl` when startup, provider, GROBID, local GPU, shutdown, or retry behavior is relevant.
    - `local_gpu_status.json` when local model loading, Metal/GPU fallback, or native crash behavior is relevant.
@@ -44,17 +49,17 @@ There are two valid modes:
    - Rendered report state in the desktop or web app when the user asks whether the output is visible, structured correctly, or usable in the app.
 
 4. Validate runtime behavior.
-   - Check whether modality stages overlap. Parallel OpenAI modality runs should show text/table/figure/supplement starting together; reconcile and synthesis should wait for modality completion.
+   - Check whether modality stages overlap. Local modality runs should show text/table/figure/supplement starting as configured; reconcile and synthesis should wait for modality completion.
    - Rank slowest stages by duration and identify the next optimization target.
-   - Call out fallback use, missing supplement/table/figure coverage, model errors, cost/call cap issues, stale timestamps, and mismatched job/document ids.
-   - Record effective provider and model mode: local/OpenAI, local GPU active/preferred, CPU fallback, or blocked native runtime.
+   - Call out fallback use, missing supplement/table/figure coverage, local model errors, runtime/token/resource cap issues, stale timestamps, and mismatched job/document ids.
+   - Record the actual hosted models or the local GPU, CPU or blocked runtime state.
    - Record GROBID readiness and parser mode when parsing or extraction failed.
 
 5. Run focused backend checks only as diagnostics or regression evidence.
    - Start with `py_compile` for touched Python modules when code changed.
    - Run targeted pytest before broad suites when the live run exposes a failure or the task changed backend behavior.
    - Do not substitute tests for a user-surface run unless the user asked for artifact/test-only QA.
-   - Avoid live OpenAI/network runs unless explicitly requested and approved.
+   - Keep routine QA local. Separate approved hosted diagnostics and record call counts, cost estimates and stage timings.
 
 6. Verify rendered report structure when app-surface review is in scope.
    - Use this only after backend artifacts identify the target report and when the app is already running or the user asked for app-surface validation.
@@ -72,8 +77,8 @@ For a normal one-run QA pass, answer these questions before recommending changes
 - Did parsing complete, and did GROBID/source diagnostics show usable main text, tables, figures, and supplements?
 - Which pipeline and analysis stages took the longest?
 - Did text, table, figure, and supplement analysis run in parallel when configured to do so?
-- Did any modality use fallback content, skip LLM calls, hit a budget/call cap, or produce an invalid report marker?
-- Was the effective model path expected for the run: local free mode versus explicit OpenAI mode?
+- Did any modality use fallback content, skip local LLM calls, hit a runtime/token/resource cap, or produce an invalid report marker?
+- Was the effective model path expected for the run: local or explicitly authorized hosted analysis?
 - If local mode was used, did the run use GPU, CPU fallback, or a blocked native runtime after a Metal crash?
 - Is the final report artifact present, internally valid, and connected to the diagnostics for that same document id?
 - If app rendering was requested, does the visible desktop/web report show the same core structure as the backend report for that document?
@@ -85,8 +90,8 @@ Use this mode when the user asks to test the app like a user would, asks to "do 
 1. Preflight before submitting anything.
    - Reuse or open the app surface first; prefer canonical web at `http://127.0.0.1:8000/web/` unless desktop behavior is under test.
    - Check `/api/status` for backend, GROBID, processing, provider, and local GPU mode.
-   - Do not run OpenAI-backed analysis unless the user explicitly opted into API cost for this run.
-   - If local mode is selected but the local llama runtime is blocked after a native Metal crash, stop before submitting and report that the user-surface run cannot complete until local inference is fixed or an explicit OpenAI run is authorized.
+   - For hosted submissions, verify consent to share the source and the effective provider.
+   - If the local llama runtime is blocked after a native Metal crash, stop before submitting and report that the user-surface run cannot complete until local inference is fixed.
    - Confirm a test paper source. Prefer an existing small local fixture or a user-provided PDF; do not guess a new external URL if network or source validity matters.
 
 2. Drive the app as a user would.
@@ -98,7 +103,7 @@ Use this mode when the user asks to test the app like a user would, asks to "do 
    - Click `Load Latest Report` or the relevant report action after completion.
 
 3. Verify both surfaces of truth.
-   - In the app, check selected job/document, status, report readiness, report sections, key findings, diagnostics, discrepancies, source coverage, model usage, and timing/cost/status indicators.
+   - In the app, check selected job/document, status, report readiness, report sections, key findings, diagnostics, discrepancies, source coverage, local model usage, and timing/status indicators.
    - In backend artifacts, read `run_timeline.json`, `analysis_diagnostics.json`, parser/source diagnostics, and report JSON/API payloads for the new document id.
    - Compare rendered structure to backend report structure and call out stale UI, missing sections, disabled exports, incorrect selected job, or diagnostics mismatch.
 
@@ -184,7 +189,7 @@ Use the bundled helper for a deterministic local summary:
 The helper reads local artifacts only. Use `--stage-diagnostics` for running, failed, or partially completed jobs; it does not require a final report or `analysis_diagnostics.json`. `--run-checks` runs local compile and focused pytest checks.
 The stage diagnostics payload includes an `artifact_organization` audit. Use it to decide whether the intermediate data fed to synthesis is well structured enough before changing prompts or rerunning the whole paper.
 Future completed runs write `intermediate_stage_index.json` under the document artifacts directory. This additive index organizes existing artifacts into stable stages and flags whether the data sent toward local LLM synthesis is source-backed, typed, and sectioned enough for reliable synthesis.
-Newer reports also include `artifact_organization.llm_input_inventory`, a bounded diagnostic inventory of the scientific details selected for LLM-facing synthesis. It stores hashes, refs, sections, modalities, detail types, and quality counts rather than full duplicated prompt text, so use it to verify what synthesis could see before changing prompts or rerunning.
+The general `artifact_organization.llm_input_inventory` describes candidates before final shortening. When a fact is missing, trace the original page, parsed chunk, section evidence, compact prompt and displayed summary separately. The optional `executive_prompt` block records final row references, hashes, detail count, whether the model supplied each section and which summaries survived validation. On older reports inspect `executive_report.synthesized_sections` and identify prompt reconstructions as replays. Never infer an OCR failure from an absent summary fact alone.
 
 Manual commands that are often useful:
 

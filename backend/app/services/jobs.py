@@ -20,6 +20,9 @@ from app.db.session import engine
 from app.services.pipeline import run_pipeline
 
 
+HOSTED_QUEUE_MESSAGE = "Queued for OpenAI analysis"
+
+
 class JobRunner:
     def __init__(self) -> None:
         self._thread: Optional[threading.Thread] = None
@@ -240,6 +243,13 @@ class JobRunner:
             ids: list[int] = []
             now = datetime.utcnow()
             for job in jobs:
+                hosted = settings.llm_provider_normalized == "openai"
+                if hosted != (job.message == HOSTED_QUEUE_MESSAGE):
+                    job.status = JobStatus.failed
+                    job.message = "Analysis provider changed or hosted run interrupted. Review and resubmit."
+                    job.updated_at = now
+                    session.add(job)
+                    continue
                 job.status = JobStatus.running
                 job.updated_at = now
                 session.add(job)
@@ -251,6 +261,8 @@ class JobRunner:
 
 def enqueue_job(session: Session, document_id: int) -> Job:
     job = Job(document_id=document_id, status=JobStatus.queued, progress=0.0)
+    if settings.llm_provider_normalized == "openai":
+        job.message = HOSTED_QUEUE_MESSAGE
     session.add(job)
     session.commit()
     session.refresh(job)
@@ -311,10 +323,12 @@ def _is_pool_failure(exc: Exception) -> bool:
 
 
 def _worker_pid_file() -> Path:
-    root = os.environ.get("PAPER_EVAL_ROOT")
-    if root:
-        return Path(root) / ".run" / "workers.json"
-    return Path(".run") / "workers.json"
+    # A diagnostic server must never reap the desktop server's active workers.
+    # Keep the original location for the default desktop and direct launches.
+    root = Path(os.environ.get("PAPER_EVAL_ROOT") or ".")
+    port = os.environ.get("PAPER_EVAL_BACKEND_PORT", "")
+    name = f"workers.{port}.json" if port.isdecimal() and port != "8000" else "workers.json"
+    return root / ".run" / name
 
 
 def _record_worker_pids(executor: ProcessPoolExecutor) -> None:

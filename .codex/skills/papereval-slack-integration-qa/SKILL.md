@@ -9,6 +9,8 @@ description: Test and triage the headless PsychPaperEvalApp integration from the
 
 Use this skill to validate the Keystone Slack integration surface for PsychPaperEvalApp from the PsychPaperEvalApp repo. Keep proof focused on backend-only behavior, mocked Slack/API tests before live Slack, and evidence that the final Slack result includes a concise summary plus links to the full local report.
 
+Provider policy: Slack-triggered PsychPaperEvalApp runs must use the wired-in local free model stack only. Do not configure or test OpenAI API-backed paper evaluations for Slack workflows. Backend status evidence should show `provider=local` and `openai_api_key_configured=false`.
+
 ## Repo Boundaries
 
 - PsychPaperEvalApp repo: current repository root.
@@ -16,6 +18,7 @@ Use this skill to validate the Keystone Slack integration surface for PsychPaper
 - Do not edit Keystone Slack unless the user explicitly asks in the current turn.
 - Do not revert or overwrite unrelated work in either repo.
 - Do not print Slack tokens, API keys, or full secret-bearing environment output.
+- Do not add or depend on OpenAI API keys for Slack workflows.
 - Do not launch the desktop app, open a browser, or start a frontend dev server. Use `scripts/run_app.py --api-only --backend-port <port>` for backend checks.
 
 ## Test Order
@@ -58,7 +61,7 @@ curl -fsS http://127.0.0.1:8765/api/status
 curl -I http://127.0.0.1:8765/web/
 ```
 
-Expected evidence: `/api/status` responds, `/web/` is served from the built static UI if `desktop_ui/dist` exists, and no desktop or frontend dev server starts. Stop the backend after the check unless the user asked to keep it running.
+Expected evidence: `/api/status` responds with `provider=local` and `openai_api_key_configured=false`, `/web/` is served from the built static UI if `desktop_ui/dist` exists, and no desktop or frontend dev server starts. Stop the backend after the check unless the user asked to keep it running.
 
 4. Rebuild static web assets only if frontend report deep-link files changed or `/web/` is missing:
 

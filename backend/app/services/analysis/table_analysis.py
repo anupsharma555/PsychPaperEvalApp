@@ -6,9 +6,10 @@ from typing import Any
 
 from app.core.config import settings
 from app.services.analysis.llm import chat_text_fast
-from app.services.analysis.prompts import TABLE_ANALYSIS_SYSTEM
+from app.services.analysis.prompts import HOSTED_TABLE_SYSTEM, TABLE_ANALYSIS_SYSTEM
 from app.services.analysis.utils import (
     add_source_excerpts_to_packets,
+    clean_source_excerpt,
     extract_json,
     filter_grounded_evidence_packets,
     max_chars_for_ctx,
@@ -42,7 +43,7 @@ RESULT_SIGNAL_RE = re.compile(
 )
 
 
-def _table_preview(table_json: str, max_rows: int = 20) -> str:
+def _table_preview(table_json: str, max_rows: int | None = 20) -> str:
     try:
         data = json.loads(table_json)
         if "data" in data and "columns" in data:
@@ -68,14 +69,17 @@ def _table_extractive_preview(table_json: str, *, meta: Any = None, max_rows: in
     return "\n".join(lines)[:8000]
 
 
-def _table_caption(meta: Any) -> str:
+def _table_meta(meta: Any) -> dict[str, Any]:
     if isinstance(meta, str):
         try:
             meta = json.loads(meta)
-        except Exception:
-            return ""
-    if not isinstance(meta, dict):
-        return ""
+        except ValueError:
+            return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _table_caption(meta: Any) -> str:
+    meta = _table_meta(meta)
     for key in ("caption", "label", "title", "table_id"):
         value = str(meta.get(key) or "").strip()
         if value:
@@ -176,25 +180,86 @@ def _compact_table_block(block: str, *, max_chars: int) -> str:
     return compact + "..."
 
 
+def _native_preview(text: str, limit: int) -> str:
+    """Keep whole lines at both ends so notes survive an oversized table."""
+    if len(text) <= limit:
+        return text
+    marker = "\n[rows omitted]\n"
+    room = max(0, limit - len(marker))
+    start = text.rfind("\n", 0, room * 2 // 3)
+    if start < 0:
+        return "[table header exceeds budget]"[:limit]
+    end = text.find("\n", len(text) - (room - start))
+    return text[:start] + marker + (text[end + 1:] if end >= 0 else "")
+
+
+def _native_excerpt(statement: str, preview: str) -> str:
+    """Locate a short source passage without inferring which cells go together."""
+    if len(preview) <= 900:
+        return preview
+
+    def terms(value: str) -> set[str]:
+        value = re.sub(r"(?<=\d),(?=\d{3}\b)", "", value.lower())
+        return set(re.findall(r"\d+(?:\.\d+)?|\.\d+|[a-z]{3,}", value))
+
+    target = terms(statement)
+    lines = preview.splitlines()
+
+    def match_score(i: int) -> int:
+        return sum(3 if word[0].isdigit() or word.startswith(".") else 1 for word in target & terms(lines[i]))
+
+    best = max(range(len(lines)), key=match_score)
+    # Keep context on both sides, including wrapped labels and footnotes.
+    start = best
+    end = best + 1
+    room = 900 - len(lines[best])
+    while start > 0 and room - len(lines[start - 1]) - 1 >= 450:
+        start -= 1
+        room -= len(lines[start]) + 1
+    while end < len(lines) and len(lines[end]) + 1 <= room:
+        room -= len(lines[end]) + 1
+        end += 1
+    excerpt = "\n".join(lines[start:end])
+    return excerpt if len(excerpt) <= 900 else clean_source_excerpt(excerpt)
+
+
 def analyze_tables(chunks: list[dict[str, Any]]) -> dict[str, Any]:
     max_tables = settings.analysis_max_tables
-    valid_anchors = {str(chunk.get("anchor", "unknown")) for chunk in chunks}
     blocks: list[str] = []
     anchor_excerpts: dict[str, str] = {}
+    native: dict[int, tuple[str, str]] = {}
+    ocr_anchors: set[str] = set()
+    extractable: dict[str, str] = {}
     for chunk in chunks[:max_tables]:
-        anchor = chunk.get("anchor", "unknown")
+        anchor = str(chunk.get("anchor", "unknown"))
         content = chunk.get("content", "")
+        meta = _table_meta(chunk.get("meta"))
         preview = _table_preview(content)
-        anchor_excerpts[str(anchor)] = _table_extractive_preview(content, meta=chunk.get("meta"))
+        if meta.get("source") == "pdf_native_table":
+            full = _table_preview(content, max_rows=None).removeprefix("table_text\n")
+            native[len(blocks)] = (anchor, full)
+        elif meta.get("ocr_source") or meta.get("source") == "pdffigures2" or preview.startswith("table\n"):
+            # Isolated digits and punctuation have no interpretable labels.
+            if not re.search(r"[^\W\d_]{3}", re.sub(r"^table(?:_text)?\n", "", preview)):
+                continue
+            ocr_anchors.add(anchor)
+        elif not preview.startswith("table_text\n"):
+            # GROBID's single-column text may be wrapped at arbitrary word
+            # boundaries. Only structured grids have actual row labels.
+            extractable[anchor] = _table_extractive_preview(content, meta=meta)
+        anchor_excerpts[anchor] = extractable.get(anchor, preview)
         blocks.append(f"[TABLE {anchor}]\n{preview}")
 
     if not blocks:
         return {"findings": [], "results": [], "evidence_packets": []}
 
+    valid_anchors = set(anchor_excerpts)
+    # Raw PDF lines and OCR grids are for model interpretation or inspection.
+    # Dumping them directly into findings can turn a footnote into a result.
     if settings.analysis_local_evidence_first_active:
         evidence_packets = filter_grounded_evidence_packets(
             normalize_evidence_packets(
-                _extractive_table_packets(anchor_excerpts, reason="local_evidence_first"),
+                _extractive_table_packets(extractable, reason="local_evidence_first"),
                 "table",
                 valid_anchors,
                 default_category="table_extractive_summary",
@@ -222,10 +287,27 @@ def analyze_tables(chunks: list[dict[str, Any]]) -> dict[str, Any]:
             },
         }
 
-    prompt = _table_analysis_prompt(blocks, max_chars=max_chars_for_ctx(settings.llm_n_ctx))
+    max_chars = max_chars_for_ctx(settings.llm_n_ctx)
+    # Share the extra space across the whole paper, never displacing another
+    # table's original preview or triggering a second request.
+    used = len(_table_analysis_prompt([], max_chars=max_chars)) + sum(len(b) + 2 for b in blocks)
+    extra = min(3500, max(0, max_chars - used))
+    native_anchors: set[str] = set()
+    by_shortfall = sorted(native, key=lambda i: len(native[i][1]) - len(blocks[i]))
+    for count, i in enumerate(by_shortfall):
+        anchor, full = native[i]
+        header = f"[TABLE {anchor}]\n"
+        base = len(blocks[i]) - len(header)
+        preview = _native_preview(full, base + extra // (len(native) - count))
+        extra -= max(0, len(preview) - base)
+        blocks[i] = header + preview
+        anchor_excerpts[anchor] = preview
+        native_anchors.add(anchor)
+    prompt = _table_analysis_prompt(blocks, max_chars=max_chars)
     prompt_chars = len(prompt)
 
-    response = chat_text_fast(prompt, system=TABLE_ANALYSIS_SYSTEM)
+    system = HOSTED_TABLE_SYSTEM if settings.llm_provider_normalized == "openai" else TABLE_ANALYSIS_SYSTEM
+    response = chat_text_fast(prompt, system=system)
     data = _normalize_llm_payload(extract_json(response))
 
     raw_packets = add_source_excerpts_to_packets(data.get("evidence_packets", []), anchor_excerpts)
@@ -268,12 +350,21 @@ def analyze_tables(chunks: list[dict[str, Any]]) -> dict[str, Any]:
         valid_anchors,
         default_category="table_quality",
     )
-    grounded_packets = filter_grounded_evidence_packets(evidence_packets)
+    grounded_packets = []
+    for packet in filter_grounded_evidence_packets(evidence_packets):
+        anchor = packet["anchor"]
+        if anchor in ocr_anchors:
+            statement = " ".join(packet["statement"].split()).rstrip(".")
+            if not re.search(r"[^\W\d_]{3}", statement) or statement in " ".join(anchor_excerpts[anchor].split()):
+                continue
+        if anchor in native_anchors:
+            packet["source_excerpt"] = _native_excerpt(packet["statement"], anchor_excerpts[anchor])
+        grounded_packets.append(packet)
     dropped_ungrounded = len(evidence_packets) - len(grounded_packets)
     evidence_packets = grounded_packets
     extractive_fallback_packets = 0
     if not evidence_packets:
-        fallback_packets = _extractive_table_packets(anchor_excerpts, reason="llm_empty_output")
+        fallback_packets = _extractive_table_packets(extractable, reason="llm_empty_output")
         evidence_packets = filter_grounded_evidence_packets(
             normalize_evidence_packets(
                 fallback_packets,

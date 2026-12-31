@@ -38,7 +38,7 @@ Only run live/scored benchmark execution when explicitly requested or clearly re
 python3 scripts/run_multi_paper_benchmark.py --tier smoke --execute
 ```
 
-If local models, GROBID, provider credentials, or network access are unavailable, use validate-only checks and report the missing runtime dependency instead of presenting a benchmark pass.
+If local models or GROBID are unavailable, use validate-only checks and report the missing runtime dependency instead of presenting a benchmark pass.
 
 ## Active App Benchmark Runs
 
@@ -60,9 +60,9 @@ Runtime preflight is required before upload. The helper checks the backend job r
 
 Provider policy:
 
-- Normal active benchmark runs use `--llm-provider local`, matching the app's default local-LLM configuration.
+- Active benchmark runs use `--llm-provider local`, independent of the desktop provider.
 - Gold standards are Codex-assisted reference targets; they are the comparison target, not the runtime provider under test.
-- Use `--llm-provider openai` only for explicit non-local provider-comparison diagnostics.
+- Keep this benchmark local. Record any separately approved hosted diagnostics outside release scores.
 
 Single-paper diagnostic run:
 
@@ -240,3 +240,7 @@ Reference markdown rules:
 - Represent tables, figures, and supplements when they contain important evidence.
 - Avoid unsupported claims and avoid copying proprietary or copyrighted text wholesale.
 - After review, update the case from `diagnostic_coverage` to `reference_comparison` and set `reference_status` to `available`.
+
+## Article rotation
+
+Vary article type, layout and source route across iterations. Include preprints and an unseen paper after a targeted repair. Track denominators, effect directions, nulls and the numbered figure and table inventory against rendered pages. Compare whole pages and cropped regions on the same evidence. Keep OCR-only measurements separate from report timing and fidelity, and do not count an uninspected page as correct.

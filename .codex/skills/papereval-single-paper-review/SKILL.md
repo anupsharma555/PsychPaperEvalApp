@@ -9,6 +9,8 @@ description: Repo-specific single-paper review workflow for PsychPaperEvalApp. U
 
 Use this skill for one paper's output quality. Use `papereval-run-qa` for runtime artifacts and timing, `papereval-benchmark` for corpus scoring, and `papereval-ui-qa` for interface behavior.
 
+Use the saved provider for historical reports. Compare sample flow (screened, enrolled and analyzed), effect directions, units, key nulls and limitations to the original pages. Treat a failed synthesis as invalid. Keep OCR-only checks separate from full reports.
+
 1. Identify the paper, run, report, and available source material before judging quality.
 2. Read local artifacts first; never assume `job_id == document_id`.
 3. Compare claims against the paper, tables, figures, supplements, and app diagnostics.
