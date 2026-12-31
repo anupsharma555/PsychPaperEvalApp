@@ -35,8 +35,6 @@ PaperEval is an AI-assisted reader for psychiatry and related research. Start wi
 
 </details>
 
-*Both views use a fictional study and sample job history.*
-
 ## Learning goals
 
 A useful exercise is to pick one result and explain it in your own words before reading the authors’ interpretation. In the example above, students who took a break recalled an average of 15 word pairs the next day, compared with 12 in the other group.
